@@ -1,0 +1,105 @@
+// crescent: unsafe
+// Files and directories: existence, type, listing, reading without failing.
+
+fn fs_path(p_: text) -> num {
+    let p: num = rt_concat(p_, "")
+    return p + 16
+}
+
+// stat(): -1 when missing, else st_mode.
+fn fs_mode(p_: text) -> num {
+    let st = rt_alloc(160)
+    if __syscall(4, fs_path(p_), st, 0, 0, 0, 0) < 0 { return -1 }
+    return band(__load(st + 24), 4294967295)
+}
+fn file_exists(p_: text) -> bool { return fs_mode(p_) >= 0 }
+// lstat(): identify symlink paths without following them.
+fn fs_is_symlink(p_: text) -> bool {
+    let st = rt_alloc(160)
+    if __syscall(6, fs_path(p_), st, 0, 0, 0, 0) < 0 { return false }
+    return band(__load(st + 24), 61440) == 40960
+}
+fn is_file(p_: text) -> bool {
+    let m = fs_mode(p_)
+    return m >= 0 and band(m, 61440) == 32768
+}
+fn is_dir(p_: text) -> bool {
+    let m = fs_mode(p_)
+    return m >= 0 and band(m, 61440) == 16384
+}
+fn fs_mtime(p_: text) -> num {
+    let st = rt_alloc(160)
+    if __syscall(4, fs_path(p_), st, 0, 0, 0, 0) < 0 { return 0 }
+    return __load(st + 88)
+}
+fn fs_size(p_: text) -> num {
+    let st = rt_alloc(160)
+    if __syscall(4, fs_path(p_), st, 0, 0, 0, 0) < 0 { return -1 }
+    return __load(st + 48)
+}
+// access(W_OK)
+fn writable(p_: text) -> bool { return __syscall(21, fs_path(p_), 2, 0, 0, 0, 0) == 0 }
+
+// The whole file, or "" when it can't be opened.
+fn file_read(p_: text) -> text {
+    let fd = __syscall(2, fs_path(p_), 0, 0, 0, 0, 0)
+    if fd < 0 { return "" }
+    let size = __syscall(8, fd, 0, 2, 0, 0, 0)
+    if size <= 0 { size = 65536 }
+    __syscall(8, fd, 0, 0, 0, 0, 0)
+    let t = rt_text_new_in(rt_region, size)
+    let got = 0
+    while got < size {
+        let r = __syscall(0, fd, t + 16 + got, size - got, 0, 0, 0)
+        if r <= 0 { size = got } else { got += r }
+    }
+    __store(t, got)
+    __store8(t + 16 + got, 0)
+    __syscall(3, fd, 0, 0, 0, 0, 0)
+    return t
+}
+
+// Entry names of a directory (no . and ..), unsorted.
+fn list_dir(p_: text) -> list[text] {
+    let out: list[text] = []
+    let fd = __syscall(2, fs_path(p_), 65536, 0, 0, 0, 0)
+    if fd < 0 { return out }
+    let buf = rt_alloc(32768)
+    while true {
+        let n = __syscall(217, fd, buf, 32768, 0, 0, 0)
+        if n <= 0 { break }
+        let off = 0
+        while off < n {
+            let reclen = band(__load(buf + off + 16), 65535)
+            let name: text = rt_cstr(buf + off + 19)
+            if name != "." and name != ".." { push(out, name) }
+            off += reclen
+        }
+    }
+    __syscall(3, fd, 0, 0, 0, 0, 0)
+    return out
+}
+
+// Sort texts by bytes (insertion sort; directory lists are short).
+fn sort_texts(l: list[text]) -> list[text] {
+    let n = len(l)
+    for i in 1..n {
+        let x = l[i]
+        let j = i - 1
+        while j >= 0 and rt_text_cmp(l[j], x) > 0 {
+            l[j + 1] = l[j]
+            j -= 1
+        }
+        l[j + 1] = x
+    }
+    return l
+}
+
+// glob(dir/*, GLOB_ONLYDIR): sorted sub-directories, hidden ones skipped.
+fn glob_dirs(p_: text) -> list[text] {
+    let out: list[text] = []
+    for e in list_dir(p_) {
+        if code(e, 0) != 46 and is_dir(p_ + "/" + e) { push(out, e) }
+    }
+    return sort_texts(out)
+}

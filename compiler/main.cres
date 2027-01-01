@@ -1,0 +1,48 @@
+// crescentc FILE.cres... [-o OUT] [--rt RUNTIME.cres] [--map SYMBOLS.txt]
+// The runtime (lib/rt.cres) is built into the compiler; --rt uses another copy,
+// which is also what the next compiler built from this run will carry.
+fn main() {
+    let a = args()
+    let out = "a.out"
+    let rtpath = ""
+    let mapfile = ""
+    let files: list[text] = []
+    let i = 0
+    while i < len(a) {
+        if a[i] == "-o" and i + 1 < len(a) {
+            out = a[i + 1]
+            i += 2
+        } else if a[i] == "--map" and i + 1 < len(a) {
+            mapfile = a[i + 1]
+            i += 2
+        } else if a[i] == "--rt" and i + 1 < len(a) {
+            rtpath = a[i + 1]
+            i += 2
+        } else {
+            push(files, a[i])
+            i += 1
+        }
+    }
+    if len(files) == 0 {
+        eprint("usage: crescentc FILE.cres... [-o OUT] [--rt RUNTIME.cres]")
+        quit(2)
+    }
+    for j in 0..len(files) {
+        push(file_names, files[j])
+        let src = read_file(files[j])
+        parse_file(src, j, slice(src, 0, 19) == "// crescent: unsafe", false)
+    }
+    if len(rtpath) > 0 {
+        runtime_src = read_file(rtpath)
+        push(file_names, rtpath)
+    } else {
+        runtime_src = __runtime()
+        push(file_names, "<runtime>")
+    }
+    parse_file(runtime_src, len(files), true, true)
+    check_program()
+    fold_program()
+    inline_calls()
+    write_bin(out, gen_program(), true)
+    if len(mapfile) > 0 { write_file(mapfile, symbol_map()) }
+}

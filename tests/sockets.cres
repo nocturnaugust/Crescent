@@ -1,0 +1,18 @@
+// Unix stream sockets: one process plays both ends.
+fn main() {
+    let path = "/tmp/crescent-test-{clock()}.sock"
+    let l = sock_listen(path)
+    let c = sock_connect(path)
+    assert(c >= 0, "connect")
+    let s = sock_accept(l)
+    assert(sock_write(c, "ping"), "client write")
+    print(sock_read(s, 100))
+    assert(sock_write(s, "pong"), "server write")
+    print(sock_read(c, 2))
+    print(sock_read(c, 100))
+    sock_close(c)
+    print(len(sock_read(s, 100)))
+    sock_close(s)
+    sock_close(l)
+    print(sock_connect("/tmp/crescent-no-such.sock"))
+}

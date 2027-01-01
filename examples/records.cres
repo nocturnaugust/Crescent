@@ -1,0 +1,23 @@
+// Record types, lists and maps.
+type Book { title: text, pages: num }
+
+fn main() {
+    let shelf: list[Book] = []
+    push(shelf, Book { title: "Dune", pages: 412 })
+    push(shelf, Book { title: "Hyperion", pages: 482 })
+    push(shelf, Book { title: "Neuromancer", pages: 271 })
+
+    let total = 0
+    for b in shelf { total += b.pages }
+    print("{len(shelf)} books, {total} pages")
+
+    let by_title: map[num] = {}
+    for b in shelf { by_title[b.title] = b.pages }
+    print(by_title["Hyperion"])
+    print(has(by_title, "Dune"))
+    print(keys(by_title))
+
+    let words = split("the quick brown fox", " ")
+    print(join(words, "-"))
+    print(upper(words[1]))
+}

@@ -1,0 +1,4 @@
+type P { x: num }
+fn main() {
+    let p = P { x: 1, z: 2 }
+}

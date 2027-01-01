@@ -1,0 +1,87 @@
+// numbers, text, bools, control flow
+type Point { x: num, y: num }
+
+let counter = 0
+
+fn fib(n: num) -> num {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn describe(p: Point) -> text {
+    return "({p.x}, {p.y})"
+}
+
+fn bump() {
+    counter += 1
+}
+
+fn main() {
+    print(1 + 2 * 3)
+    print(7 / 2)
+    print(-7 % 3)
+    print(10m)
+    print(2h + 30s)
+    let name = "Ada"
+    print("hi {name}, {1 + 1} things")
+    print("braces \{ok\}")
+    print(fib(20))
+    let p = Point { x: 3, y: 4 }
+    p.x = 5
+    print(describe(p))
+    print(p)
+    let xs = [3, 1, 2]
+    push(xs, 9)
+    print(xs)
+    print(len(xs))
+    let total = 0
+    for x in xs { total += x }
+    print(total)
+    for i in 0..5 {
+        if i == 1 { continue }
+        if i == 4 { break }
+        print(i)
+    }
+    let m = {"a": 1, "b": 2}
+    m["c"] = 3
+    m["a"] = 10
+    print(m)
+    print(has(m, "b"))
+    remove(m, "b")
+    print(keys(m))
+    for k in m { print("{k}={m[k]}") }
+    let s = "Hello, World"
+    print(upper(s))
+    print(lower(s))
+    print(s starts with "Hell")
+    print(s ends with "x")
+    print(s contains "lo, W")
+    print(xs contains 9)
+    print(split("a,b,,c", ","))
+    print(split("  !mute  bob  10 ", ""))
+    print(join(["x", "y", "z"], "-"))
+    print(slice(s, 7, 100))
+    print(find(s, "World"))
+    print(replace("a-b-c", "-", "+"))
+    print(html("<b>\"Tom\" & 'Jerry'</b>"))
+    print(trim("  pad  ") + "|")
+    print(to_num("42") + to_num("-8") + to_num("x"))
+    print(str(12) + str(true))
+    print(repeat("ab", 3))
+    print(s[0] + s[7])
+    print(abs(-5) + min(3, 9) + max(3, 9))
+    let n = 0
+    while n < 3 { n += 1 }
+    print(n)
+    print(not (1 == 2) and (true or false))
+    bump()
+    bump()
+    print(counter)
+    let words: list[text] = []
+    print(len(words))
+    let empty: map[num] = {}
+    print(empty)
+    print([[1, 2], [3]])
+    print("a" < "b")
+    if n == 1 { print("one") } else if n == 3 { print("three") } else { print("other") }
+}

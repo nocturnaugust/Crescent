@@ -1,0 +1,13 @@
+// Loops, conditions and text interpolation.
+fn fizzbuzz(n: num) -> text {
+    if n % 15 == 0 { return "FizzBuzz" }
+    if n % 3 == 0 { return "Fizz" }
+    if n % 5 == 0 { return "Buzz" }
+    return "{n}"
+}
+
+fn main() {
+    for i in 1..16 {
+        print(fizzbuzz(i))
+    }
+}

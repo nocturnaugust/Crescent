@@ -1,0 +1,26 @@
+// arena_begin()/arena_end(): per-request scratch memory for long-running
+// programs. What is stored into longer-lived values (globals, their lists
+// and maps) is copied out; everything else is freed by arena_end().
+let keep: map[list[text]] = {}
+let total = 0
+
+fn work(i: num) -> num {
+    let parts: list[text] = []
+    for j in 0..50 { push(parts, "item {i}-{j}") }
+    let s = join(parts, ",")
+    if i % 10000 == 0 { keep["r{i}"] = [s, upper("x{i}")] }
+    return len(s)
+}
+
+fn main() {
+    for i in 0..30000 {
+        arena_begin()
+        total += work(i)
+        arena_end()
+    }
+    print(total)
+    print(len(keep))
+    print(keep["r20000"][1])
+    print(slice(keep["r10000"][0], 0, 30))
+    arena_end()
+}

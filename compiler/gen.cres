@@ -1,0 +1,1746 @@
+// Crescent compiler: x86-64 code generator and ELF writer.
+// Stack machine: every expression leaves its value in rax; temporaries live on
+// the machine stack. Calls push arguments left to right; the callee copies them
+// into its frame slots at [rbp - 8*(slot+1)]; the caller pops them.
+
+let code: list[num] = []
+let data: list[num] = []
+
+// code fixups: kind 1 = rip-relative to a data offset, 2 = rip-relative to a
+// type descriptor, 3 = rel32 call to a function
+let cfix_pos: list[num] = []
+let cfix_kind: list[num] = []
+let cfix_val: list[num] = []
+// data fixups (absolute 64-bit): 1 = data offset, 2 = descriptor, 4 = function
+let dfix_pos: list[num] = []
+let dfix_kind: list[num] = []
+let dfix_val: list[num] = []
+
+let fn_addr: list[num] = []
+let lab_pos: list[num] = []
+let jfix_pos: list[num] = []
+let jfix_lab: list[num] = []
+let brk_labs: list[num] = []
+let cont_labs: list[num] = []
+let ret_lab = 0
+
+let lit_off: map[num] = {}
+let desc_off: list[num] = []
+let goff_sp0 = 0
+let handler_tab = 0
+let files_tab = 0
+let runtime_src = ""
+
+let BASE = 4194304
+let HDR = 176
+
+// ---------- bytes ----------
+fn e1(b: num) { push(code, band(b, 255)) }
+fn e2(a: num, b: num) { e1(a); e1(b) }
+fn e3(a: num, b: num, c: num) { e1(a); e1(b); e1(c) }
+fn e4(v: num) {
+    push(code, band(v, 255))
+    push(code, band(shr(v, 8), 255))
+    push(code, band(shr(v, 16), 255))
+    push(code, band(shr(v, 24), 255))
+}
+fn e8(v: num) { e4(v); e4(shr(v, 32)) }
+fn put4(buf: list[num], p: num, v: num) {
+    for i in 0..4 { buf[p + i] = band(shr(v, 8 * i), 255) }
+}
+fn put8(buf: list[num], p: num, v: num) {
+    for i in 0..8 { buf[p + i] = band(shr(v, 8 * i), 255) }
+}
+fn d8(v: num) {
+    for i in 0..8 { push(data, band(shr(v, 8 * i), 255)) }
+}
+fn dalign() {
+    while len(data) % 8 != 0 { push(data, 0) }
+}
+fn cfix(kind: num, val: num) {
+    push(cfix_pos, len(code))
+    push(cfix_kind, kind)
+    push(cfix_val, val)
+    e4(0)
+}
+fn dfix(kind: num, val: num) {
+    push(dfix_pos, len(data))
+    push(dfix_kind, kind)
+    push(dfix_val, val)
+    d8(0)
+}
+
+fn ebs(l: list[num]) { for b in l { e1(b) } }
+// BlaMka: X = X + Y + 2*lo(X)*lo(Y), X and Y in r8..r11 (0..3).
+fn argon_bl(x: num, y: num) {
+    e3(68, 137, 192 + 8 * x)    // mov eax, rXd
+    e3(68, 137, 193 + 8 * y)    // mov ecx, rYd
+    ebs([72, 15, 175, 193])     // imul rax, rcx
+    e3(72, 1, 192)              // add rax, rax
+    e3(77, 1, 192 + 8 * y + x)  // add rX, rY
+    e3(73, 1, 192 + x)          // add rX, rax
+}
+fn argon_xr(d: num, a: num, n: num) {
+    e3(77, 49, 192 + 8 * a + d) // xor rD, rA
+    e3(73, 193, 200 + d)        // ror rD, n
+    e1(n)
+}
+
+
+// ---- SSE2 Argon2 permutation (used by __argon_block) ----
+// Slice state: xmm0..7 hold word pairs (2j, 2j+1) of the 16-word slice;
+// xmm8/xmm9 carry the diagonal-step packs, xmm10/xmm11 are BlaMka temps.
+// Column step: vector G on (X0,X2,X4,X6) and (X1,X3,X5,X7) - the lanes
+// are exactly the scalar quads (0,4,8,12)+(1,5,9,13) and
+// (2,6,10,14)+(3,7,11,15). Diagonal quads pair up the same way; their
+// B and D operands are packed with shufpd and scattered back after.
+fn av_rex(reg: num, rm: num) {
+    let r = 64 + 4 * shr(reg, 3) + shr(rm, 3)
+    if r != 64 { e1(r) }
+}
+fn av_op(op: num, d: num, s: num) {
+    e1(102)
+    av_rex(d, s)
+    e2(15, op)
+    e1(192 + 8 * band(d, 7) + band(s, 7))
+}
+fn av_mov(d: num, s: num) { av_op(111, d, s) }
+fn av_paddq(d: num, s: num) { av_op(212, d, s) }
+fn av_pxor(d: num, s: num) { av_op(239, d, s) }
+fn av_pmuludq(d: num, s: num) { av_op(244, d, s) }
+fn av_por(d: num, s: num) { av_op(235, d, s) }
+fn av_shuf(op: num, d: num, s: num, imm: num) {
+    e1(102)
+    av_rex(d, s)
+    e2(15, op)
+    e1(192 + 8 * band(d, 7) + band(s, 7))
+    e1(imm)
+}
+fn av_pshufd(d: num, s: num, imm: num) { av_shuf(112, d, s, imm) }
+fn av_shufpd(d: num, s: num, imm: num) { av_shuf(198, d, s, imm) }
+fn av_pshufb(d: num, m: num) {
+    e1(102)
+    av_rex(d, m)
+    e2(15, 56)
+    e1(0)
+    e1(192 + 8 * band(d, 7) + band(m, 7))
+}
+fn av_setmask(x: num, bs: list[num]) {
+    let lo: num = 0
+    let hi: num = 0
+    for i in 0..8 { lo = bor(lo, shl(bs[i], 8 * i)); hi = bor(hi, shl(bs[i] + 8, 8 * i)) }
+    e2(73, 186)
+    e8(lo)
+    e1(102)
+    e1(73 + 4 * shr(x, 3))
+    e2(15, 110)
+    e1(194 + 8 * band(x, 7))
+    e2(73, 186)
+    e8(hi)
+    e1(102)
+    e1(77)
+    e2(15, 110)
+    e1(250)
+    av_op(108, x, 15)
+}
+fn av_shift(op2: num, d: num, imm: num) {
+    e1(102)
+    if d >= 8 { e1(65) }
+    e2(15, 115)
+    e1(192 + 8 * op2 + band(d, 7))
+    e1(imm)
+}
+fn av_psrlq(d: num, imm: num) { av_shift(2, d, imm) }
+fn av_psllq(d: num, imm: num) { av_shift(6, d, imm) }
+fn av_ld(x: num, disp: num) {
+    e1(243)
+    e2(15, 111)
+    e1(130 + 8 * x)
+    e4(disp)
+}
+fn av_st(x: num, disp: num) {
+    e1(243)
+    e2(15, 127)
+    e1(130 + 8 * x)
+    e4(disp)
+}
+fn av_bl(x: num, y: num) {
+    av_mov(10, x)
+    av_mov(11, y)
+    av_pmuludq(10, 11)
+    av_paddq(10, 10)
+    av_paddq(x, y)
+    av_paddq(x, 10)
+}
+fn av_rotr(d: num, n: num) {
+    if n == 32 { av_pshufd(d, d, 177); return }
+    if n == 24 { av_pshufb(d, 12); return }
+    if n == 16 { av_pshufb(d, 13); return }
+    av_mov(10, d)
+    av_psrlq(10, n)
+    av_psllq(d, 64 - n)
+    av_por(d, 10)
+}
+fn av_xr(d: num, a: num, n: num) {
+    av_pxor(d, a)
+    av_rotr(d, n)
+}
+fn av_g(a: num, b: num, c: num, d: num) {
+    av_bl(a, b); av_xr(d, a, 32)
+    av_bl(c, d); av_xr(b, c, 24)
+    av_bl(a, b); av_xr(d, a, 16)
+    av_bl(c, d); av_xr(b, c, 63)
+}
+
+// Argon2 G on the qwords at block indices a b c d (base rdx), in r8-r11.
+fn argon_g(a: num, b: num, c: num, d: num) {
+    e3(76, 139, 130); e4(8 * a)
+    e3(76, 139, 138); e4(8 * b)
+    e3(76, 139, 146); e4(8 * c)
+    e3(76, 139, 154); e4(8 * d)
+    argon_bl(0, 1); argon_xr(3, 0, 32)
+    argon_bl(2, 3); argon_xr(1, 2, 24)
+    argon_bl(0, 1); argon_xr(3, 0, 16)
+    argon_bl(2, 3); argon_xr(1, 2, 63)
+    e3(76, 137, 130); e4(8 * a)
+    e3(76, 137, 138); e4(8 * b)
+    e3(76, 137, 146); e4(8 * c)
+    e3(76, 137, 154); e4(8 * d)
+}
+
+// ---------- labels ----------
+fn new_label() -> num {
+    push(lab_pos, -1)
+    return len(lab_pos) - 1
+}
+fn place(l: num) { lab_pos[l] = len(code) }
+fn jfix(l: num) {
+    push(jfix_pos, len(code))
+    push(jfix_lab, l)
+    e4(0)
+}
+fn jmp(l: num) { e1(233); jfix(l) }
+fn jz(l: num) { e3(72, 133, 192); e2(15, 132); jfix(l) }
+fn jnz(l: num) { e3(72, 133, 192); e2(15, 133); jfix(l) }
+fn jcc(cc: num, l: num) { e2(15, 128 + cc); jfix(l) }
+
+// ---------- instructions ----------
+let CC_B = 2
+let CC_AE = 3
+let CC_E = 4
+let CC_NE = 5
+let CC_BE = 6
+let CC_A = 7
+let CC_L = 12
+let CC_GE = 13
+let CC_LE = 14
+let CC_G = 15
+
+fn push_rax() { e1(80) }
+fn pop_rax() { e1(88) }
+fn pop_rcx() { e1(89) }
+fn mov_rcx_rax() { e3(72, 137, 193) }
+fn dup() { e3(255, 52, 36) }
+fn imm(v: num) {
+    if v >= -2147483648 and v <= 2147483647 {
+        e3(72, 199, 192)
+        e4(v)
+    } else {
+        e2(72, 184)
+        e8(v)
+    }
+}
+fn push_imm(v: num) {
+    if v >= -2147483648 and v <= 2147483647 {
+        e1(104)
+        e4(v)
+    } else {
+        imm(v)
+        push_rax()
+    }
+}
+let cur_np = 0
+fn slot_disp(s: num) -> num {
+    if s < cur_np { return 16 + 8 * (cur_np - 1 - s) }
+    return -8 * (s - cur_np + 1)
+}
+// The most used variables of a function live in rbx, r12..r15, which every
+// function saves on entry and restores on return.
+let slot_reg: list[num] = []
+let used_regs: list[num] = []
+let REGS = [3, 12, 13, 14, 15]
+fn sreg(s: num) -> num {
+    if s < len(slot_reg) { return slot_reg[s] }
+    return -1
+}
+fn rex_r(r: num) -> num { if r >= 8 { return 76 } return 72 }
+fn rex_b(r: num) -> num { if r >= 8 { return 73 } return 72 }
+fn rlo(r: num) -> num { return band(r, 7) }
+fn load_local(s: num) {
+    let r = sreg(s)
+    if r >= 0 { e3(rex_r(r), 137, 192 + 8 * rlo(r)); return }
+    e3(72, 139, 133); e4(slot_disp(s))
+}
+fn store_local(s: num) {
+    let r = sreg(s)
+    if r >= 0 { e3(rex_b(r), 137, 192 + rlo(r)); return }
+    e3(72, 137, 133); e4(slot_disp(s))
+}
+fn load_rcx_local(s: num) {
+    let r = sreg(s)
+    if r >= 0 { e3(rex_r(r), 137, 193 + 8 * rlo(r)); return }
+    e3(72, 139, 141); e4(slot_disp(s))
+}
+// add or sub (o = 1 or 41) rax into a variable
+fn addsub_local(s: num, o: num) {
+    let r = sreg(s)
+    if r >= 0 { e3(rex_b(r), o, 192 + rlo(r)); return }
+    e3(72, o, 133); e4(slot_disp(s))
+}
+fn cmp_rax_local(s: num) {
+    let r = sreg(s)
+    if r >= 0 { e3(rex_r(r), 57, 192 + 8 * rlo(r)); return }
+    e3(72, 59, 133); e4(slot_disp(s))
+}
+fn inc_local(s: num) {
+    let r = sreg(s)
+    if r >= 0 { e3(rex_b(r), 131, 192 + rlo(r)); e1(1); return }
+    e3(72, 131, 133); e4(slot_disp(s)); e1(1)
+}
+// how often each variable is used, loops counting ten times per level
+let use_cnt: list[num] = []
+fn use_slot(s: num, w: num) {
+    if s >= 0 and s < len(use_cnt) { use_cnt[s] += w }
+}
+fn count_uses(e: Node, w: num) {
+    let k = e.k
+    if (k == N_IDENT and e.glob == 0) or k == N_LET { use_slot(e.slot, w) }
+    if k == N_INLINE {
+        for s in e.fmap { use_slot(s, w) }
+    }
+    let inner = w
+    if k == N_WHILE or k == N_FOR or k == N_FORRANGE {
+        if w < 100000 { inner = w * 10 }
+        use_slot(e.slot, inner)
+        use_slot(e.slot2, inner)
+        use_slot(e.slot3, 2 * inner)
+    }
+    for x in e.kids { count_uses(x, inner) }
+}
+fn pick_regs(nslots: num, body: Node) {
+    use_cnt = []
+    slot_reg = []
+    used_regs = []
+    for i in 0..nslots {
+        push(use_cnt, 0)
+        push(slot_reg, -1)
+    }
+    count_uses(body, 1)
+    for r in REGS {
+        let best = -1
+        for i in 0..nslots {
+            if slot_reg[i] < 0 and use_cnt[i] >= 3 and (best < 0 or use_cnt[i] > use_cnt[best]) { best = i }
+        }
+        if best >= 0 {
+            slot_reg[best] = r
+            push(used_regs, r)
+        }
+    }
+}
+fn load_global(g: num) { e3(72, 139, 5); cfix(1, 8 * g) }
+fn store_global(g: num) { e3(72, 137, 5); cfix(1, 8 * g) }
+fn lea_data(off: num) { e3(72, 141, 5); cfix(1, off) }
+fn lea_desc(t: num) { e3(72, 141, 5); cfix(2, t) }
+fn push_desc(t: num) { lea_desc(t); push_rax() }
+fn load_field(off: num) { e3(72, 139, 128); e4(off) }
+fn add_rsp(n: num) {
+    if n > 0 { e3(72, 129, 196); e4(n) }
+}
+fn setcc(cc: num) {
+    e3(15, 144 + cc, 192)
+    e2(72, 15); e2(182, 192)
+}
+fn cmp_rax_rcx() { e3(72, 57, 200) }
+
+fn rt(name: text) -> num {
+    if not has(fn_idx, name) {
+        eprint("internal: the runtime has no function {name}")
+        quit(2)
+    }
+    return fn_idx[name]
+}
+// call a function whose arguments are already pushed
+fn call_n(fi: num, nargs: num) {
+    e1(232)
+    cfix(3, fi)
+    add_rsp(8 * nargs)
+}
+fn call_rt(name: text, nargs: num) { call_n(rt(name), nargs) }
+
+// Append a text interpolation part without the rt_sb_text call on the common
+// within-capacity path. The original builder remains on the expression stack;
+// the duplicate builder and part are consumed here. If growth is required,
+// defer to rt_sb_text so its allocation semantics stay authoritative.
+fn gen_interp_text() {
+    pop_rcx()                  // duplicated builder -> rcx
+    e3(72, 137, 198)           // rsi = text (rax)
+    e3(73, 137, 202)           // r10 = builder (rcx)
+    e3(72, 139, 22)            // rdx = text length
+    ebs([77, 139, 66, 8])      // r8 = builder length
+    ebs([77, 139, 74, 16])     // r9 = builder capacity
+    ebs([77, 137, 195])        // r11 = builder length
+    ebs([73, 1, 211])          // r11 += text length
+    ebs([77, 57, 203])         // compare new length with capacity
+    let slow = new_label()
+    let done = new_label()
+    jcc(CC_A, slow)
+    ebs([73, 139, 58])         // rdi = buffer
+    ebs([74, 141, 124, 7, 16]) // rdi = buffer + old length + text header
+    ebs([72, 141, 118, 16])    // rsi = text bytes
+    ebs([72, 137, 209])        // rcx = text length
+    ebs([243, 164])            // rep movsb
+    ebs([77, 137, 90, 8])      // builder length = new length
+    jmp(done)
+    place(slow)
+    ebs([76, 137, 208])        // rax = builder
+    push_rax()
+    e3(72, 137, 240)           // rax = text
+    push_rax()
+    call_rt("rt_sb_text", 2)
+    place(done)
+}
+
+// ---------- literals and descriptors ----------
+fn fnv(s: text) -> num {
+    let h = 2166136261
+    for i in 0..len(s) {
+        h = band(bxor(h, code(s, i)) * 16777619, 4294967295)
+    }
+    if h == 0 { h = 1 }
+    return h
+}
+fn lit(s: text) -> num {
+    if has(lit_off, s) { return lit_off[s] }
+    dalign()
+    let off = len(data)
+    d8(len(s))
+    d8(bor(2, shl(fnv(s), 32)))
+    for i in 0..len(s) { push(data, code(s, i)) }
+    push(data, 0)
+    lit_off[s] = off
+    return off
+}
+
+fn emit_descs() {
+    dalign()
+    let n = len(ty_k)
+    let start = len(data)
+    // fixed size so every address is known before filling
+    for t in 0..n {
+        push(desc_off, len(data))
+        let nf = 0
+        if ty_k[t] == TY_REC { nf = len(recs[ty_r[t]].fnames) }
+        for i in 0..4 + 2 * nf { d8(0) }
+    }
+    let save: list[num] = []
+    for t in 0..n {
+        let p = desc_off[t]
+        put8(data, p, ty_k[t])
+        if ty_k[t] == TY_LIST or ty_k[t] == TY_MAP {
+            push(dfix_pos, p + 8)
+            push(dfix_kind, 2)
+            push(dfix_val, ty_e[t])
+        }
+        if ty_k[t] == TY_REC {
+            let r = recs[ty_r[t]]
+            let nf = len(r.fnames)
+            put8(data, p + 16, nf)
+            push(dfix_pos, p + 24)
+            push(dfix_kind, 1)
+            push(dfix_val, lit(r.name))
+            for i in 0..nf {
+                push(dfix_pos, p + 32 + 8 * i)
+                push(dfix_kind, 2)
+                push(dfix_val, r.ftypes[i])
+                push(dfix_pos, p + 32 + 8 * (nf + i))
+                push(dfix_kind, 1)
+                push(dfix_val, lit(r.fnames[i]))
+            }
+        }
+    }
+}
+
+// ---------- expressions ----------
+
+// ---------- operands ----------
+fn fits32(v: num) -> bool { return v >= -2147483648 and v <= 2147483647 }
+// an operand that can go straight into rcx without touching the stack
+fn simple(e: Node) -> bool {
+    if e.k == N_NUM or e.k == N_BOOL { return fits32(e.n) }
+    return e.k == N_IDENT
+}
+fn imm_ok(e: Node) -> bool { return (e.k == N_NUM or e.k == N_BOOL) and fits32(e.n) }
+// compare a with b, leaving the flags set: a literal b becomes the instruction's
+// own operand (test for zero)
+fn gen_cmp(a: Node, b: Node) {
+    if imm_ok(b) {
+        gen(a)
+        if b.n == 0 { e3(72, 133, 192) } else { e2(72, 61); e4(b.n) }
+        return
+    }
+    gen_operands(a, b)
+    cmp_rax_rcx()
+}
+fn gen_rcx(e: Node) {
+    if e.k == N_NUM or e.k == N_BOOL { e3(72, 199, 193); e4(e.n); return }
+    if e.glob == 1 { e3(72, 139, 13); cfix(1, 8 * e.slot); return }
+    load_rcx_local(e.slot)
+}
+// a in rax, b in rcx
+fn gen_operands(a: Node, b: Node) {
+    // a local variable or a literal can't be changed by evaluating b (only
+    // statements assign to locals), so b can go first and skip the stack
+    if not simple(b) and simple(a) and (a.k != N_IDENT or a.glob == 0) {
+        gen(b)
+        mov_rcx_rax()
+        gen(a)
+        return
+    }
+    gen(a)
+    if simple(b) {
+        gen_rcx(b)
+        return
+    }
+    push_rax()
+    gen(b)
+    mov_rcx_rax()
+    pop_rax()
+}
+fn is_cmp(op: num) -> bool {
+    return op == T_EQ or op == T_NE or op == T_LT or op == T_LE or op == T_GT or op == T_GE
+}
+fn cmp_cc(op: num) -> num {
+    if op == T_EQ { return CC_E }
+    if op == T_NE { return CC_NE }
+    if op == T_LT { return CC_L }
+    if op == T_LE { return CC_LE }
+    if op == T_GT { return CC_G }
+    return CC_GE
+}
+// a comparison done with cmp on two numbers or two references
+fn inline_cmp(e: Node) -> bool {
+    if e.k != N_BINARY or not is_cmp(e.op) { return false }
+    return not (e.kids[0].ty == TT and e.kids[1].ty == TT)
+}
+// jump to l when e is true (when = true) or false (when = false)
+fn gen_jump(e: Node, l: num, when: bool) {
+    if e.k == N_BOOL {
+        if (e.n != 0) == when { jmp(l) }
+        return
+    }
+    if e.k == N_UNARY and e.op != T_MINUS {
+        gen_jump(e.kids[0], l, not when)
+        return
+    }
+    if e.k == N_BINARY and (e.op == T_AND or e.op == T_OR) {
+        if (e.op == T_AND) == when {
+            let skip = new_label()
+            gen_jump(e.kids[0], skip, not when)
+            gen_jump(e.kids[1], l, when)
+            place(skip)
+        } else {
+            gen_jump(e.kids[0], l, when)
+            gen_jump(e.kids[1], l, when)
+        }
+        return
+    }
+    if inline_cmp(e) {
+        gen_cmp(e.kids[0], e.kids[1])
+        let cc = cmp_cc(e.op)
+        if not when { cc = bxor(cc, 1) }
+        jcc(cc, l)
+        return
+    }
+    gen(e)
+    if when { jnz(l) } else { jz(l) }
+}
+
+// ---------- division by a constant (multiply by a magic number) ----------
+let MINI = shl(1, 63)
+fn ult(a: num, b: num) -> bool { return bxor(a, MINI) < bxor(b, MINI) }
+let udq = 0
+let udr = 0
+fn udivmod(n: num, d: num) {
+    let q = 0
+    let r = 0
+    for i in 0..64 {
+        let bit = 63 - i
+        r = bor(shl(r, 1), band(shr(n, bit), 1))
+        if not ult(r, d) {
+            r = r - d
+            q = bor(q, shl(1, bit))
+        }
+    }
+    udq = q
+    udr = r
+}
+let mg_m = 0
+let mg_s = 0
+// Hacker's Delight, signed magic for a divisor d >= 2
+fn magic(d: num) {
+    let two63 = MINI
+    udivmod(two63, d)
+    let anc = two63 - 1 - udr
+    let p = 63
+    udivmod(two63, anc)
+    let q1 = udq
+    let r1 = udr
+    udivmod(two63, d)
+    let q2 = udq
+    let r2 = udr
+    while true {
+        p += 1
+        q1 = 2 * q1
+        r1 = 2 * r1
+        if not ult(r1, anc) { q1 += 1; r1 = r1 - anc }
+        q2 = 2 * q2
+        r2 = 2 * r2
+        if not ult(r2, d) { q2 += 1; r2 = r2 - d }
+        let delta = d - r2
+        if not (ult(q1, delta) or (q1 == delta and r1 == 0)) { break }
+    }
+    mg_m = q2 + 1
+    mg_s = p - 64
+}
+// rax = rax / d or rax % d, for a constant 2 <= d < 2^31
+fn gen_divc(d: num, want_mod: bool) {
+    magic(d)
+    e3(72, 137, 193)
+    e2(72, 184)
+    e8(mg_m)
+    e3(72, 247, 233)
+    if mg_m < 0 { e3(72, 1, 202) }
+    if mg_s > 0 { e3(72, 193, 250); e1(mg_s) }
+    e3(72, 137, 208)
+    e3(72, 193, 232); e1(63)
+    e3(72, 1, 208)
+    if want_mod {
+        e3(72, 105, 192); e4(d)
+        e3(72, 41, 193)
+        e3(72, 137, 200)
+    }
+}
+// base + constant offset, for loads and stores
+fn addr_off(e: Node) -> bool {
+    if e.k != N_BINARY or e.op != T_PLUS { return false }
+    let b = e.kids[1]
+    return e.kids[0].ty == TN and b.k == N_NUM and fits32(b.n)
+}
+
+// ---------- loop arenas ----------
+// A loop whose body allocates runs each pass in the arena, so what one pass
+// builds is freed when the pass ends; what it stores into longer-lived values
+// is copied out by the runtime. Passes that keep values in variables from
+// outside the loop, or return them, are left alone.
+let fn_raw = false
+let arena_depth = 0
+let loop_out: list[num] = []
+let loop_in: list[num] = []
+fn alloc_bi(b: num) -> bool {
+    if b == B_STR or b == B_UPPER or b == B_LOWER or b == B_TRIM or b == B_SPLIT or b == B_JOIN { return true }
+    if b == B_SLICE or b == B_REPLACE or b == B_REPEAT or b == B_HTML or b == B_KEYS or b == B_ARGS { return true }
+    return b == B_READFILE or b == B_CHR or b == B_SOCKREAD or b == B_NEWUSER or b == B_NEWROOM
+}
+fn allocs(e: Node) -> bool {
+    let k = e.k
+    if k == N_INTERP or k == N_LIST or k == N_MAP or k == N_REC { return true }
+    if k == N_CALL {
+        if e.fni >= 0 or alloc_bi(e.bi) { return true }
+    }
+    if k == N_BINARY and e.op == T_PLUS and e.ty == TT { return true }
+    if k == N_ASSIGN and e.op == T_PLUSEQ and e.kids[0].ty == TT { return true }
+    if k == N_INDEX and e.kids[0].ty == TT { return true }
+    if k == N_FOR and ty_k[e.kids[0].ty] == TY_MAP { return true }
+    for x in e.kids {
+        if allocs(x) { return true }
+    }
+    return false
+}
+fn keeps(e: Node, mark: num) -> bool {
+    let k = e.k
+    if k == N_ASSIGN {
+        let tg = e.kids[0]
+        if tg.k == N_IDENT and tg.glob == 0 and tg.slot < mark and is_ptr_t(tg.ty) { return true }
+    }
+    if k == N_RETURN and len(e.kids) > 0 and is_ptr_t(e.kids[0].ty) { return true }
+    if k == N_CALL and (e.bi == B_ARENABEGIN or e.bi == B_ARENAEND) { return true }
+    for x in e.kids {
+        if keeps(x, mark) { return true }
+    }
+    return false
+}
+// Storing a list, map or record built in the pass would copy it out of the
+// arena, and the copy would stop seeing later changes, so such loops are
+// left alone too, including through the functions they call.
+let fn_mut: list[bool] = []
+fn is_mut_t(t: num) -> bool { return t >= 0 and ty_k[t] >= TY_LIST }
+fn stores_mut(e: Node) -> bool {
+    let k = e.k
+    if k == N_CALL {
+        if e.fni >= 0 and fn_mut[e.fni] { return true }
+        if e.bi == B_PUSH and is_mut_t(e.kids[1].ty) { return true }
+        if e.bi == B_ENTER or e.bi == B_EXIT or e.bi == B_DELIVER { return true }
+    }
+    if k == N_ASSIGN and is_mut_t(e.kids[1].ty) {
+        let tg = e.kids[0]
+        if tg.k != N_IDENT or tg.glob == 1 { return true }
+    }
+    for x in e.kids {
+        if stores_mut(x) { return true }
+    }
+    return false
+}
+fn find_mut() {
+    for f in fns { push(fn_mut, false) }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..len(fns) {
+            if not fn_mut[i] and stores_mut(fns[i].body) {
+                fn_mut[i] = true
+                changed = true
+            }
+        }
+    }
+}
+fn arena_loop(s: Node, body: Node) -> bool {
+    if fn_raw { return false }
+    return allocs(body) and not keeps(body, s.n) and not stores_mut(body)
+}
+fn leave_arenas(n: num) {
+    for i in 0..n { call_rt("rt_leave_h", 0) }
+}
+
+fn is_ptr_t(t: num) -> bool { return t >= 0 and ty_k[t] >= TY_TEXT }
+
+fn gen_args(e: Node) {
+    for a in e.kids {
+        gen(a)
+        push_rax()
+    }
+}
+
+fn gen(e: Node) {
+    let k = e.k
+    if k == N_NUM or k == N_BOOL { imm(e.n); return }
+    if k == N_STR { lea_data(lit(e.s)); return }
+    if k == N_INTERP {
+        load_global(glob_idx["rt_region"])
+        push_rax()
+        call_rt("rt_sb_new_in", 1)
+        push_rax()
+        for p in e.kids {
+            dup()
+            if p.k == N_STR {
+                lea_data(lit(p.s))
+                gen_interp_text()
+            } else {
+                gen(p)
+                if p.ty == TT { gen_interp_text() } else {
+                    push_rax()
+                    if p.ty == TN { call_rt("rt_sb_num", 2) } else {
+                        push_desc(p.ty)
+                        call_rt("rt_sb_val", 3)
+                    }
+                }
+            }
+        }
+        call_rt("rt_sb_done", 1)
+        return
+    }
+    if k == N_IDENT {
+        if e.glob == 1 { load_global(e.slot) } else { load_local(e.slot) }
+        return
+    }
+    if k == N_LIST {
+        push_desc(e.ty)
+        push_imm(len(e.kids))
+        call_rt("rt_list_new", 2)
+        push_rax()
+        for x in e.kids {
+            dup()
+            gen(x)
+            push_rax()
+            call_rt("rt_list_push", 2)
+        }
+        pop_rax()
+        return
+    }
+    if k == N_MAP {
+        push_desc(e.ty)
+        call_rt("rt_map_new", 1)
+        push_rax()
+        let i = 0
+        while i < len(e.kids) {
+            dup()
+            gen(e.kids[i])
+            push_rax()
+            gen(e.kids[i + 1])
+            push_rax()
+            call_rt("rt_map_set", 3)
+            i += 2
+        }
+        pop_rax()
+        return
+    }
+    if k == N_REC {
+        push_desc(e.ty)
+        call_rt("rt_rec_new", 1)
+        push_rax()
+        // the record is new, so it is in the current region and every value
+        // can be stored as it is (rt_rec_set's region check always passes)
+        for i in 0..len(e.kids) {
+            gen(e.kids[i])
+            e4(604801864)          // mov rcx, [rsp]
+            e3(72, 137, 129); e4(32 + 8 * e.fmap[i])
+        }
+        pop_rax()
+        return
+    }
+    if k == N_FIELD {
+        gen(e.kids[0])
+        load_field(32 + 8 * e.field)
+        return
+    }
+    if k == N_INDEX and ty_k[e.kids[0].ty] == TY_LIST {
+        let slow = new_label()
+        let done = new_label()
+        gen_operands(e.kids[0], e.kids[1])
+        e2(72, 59); e2(72, 32)
+        jcc(CC_AE, slow)
+        e2(72, 139); e2(64, 48)
+        e2(72, 139); e2(4, 200)
+        jmp(done)
+        place(slow)
+        push_rax()
+        e1(81)
+        push_imm(e.line)
+        call_rt("rt_list_get", 3)
+        place(done)
+        return
+    }
+    if k == N_INDEX {
+        let t = e.kids[0].ty
+        gen_args(e)
+        push_imm(e.line)
+        if ty_k[t] == TY_LIST { call_rt("rt_list_get", 3) }
+        else if ty_k[t] == TY_MAP { call_rt("rt_map_get", 3) }
+        else { call_rt("rt_text_at", 3) }
+        return
+    }
+    if k == N_INLINE {
+        let np = len(e.fmap)
+        for j in 0..np {
+            gen(e.kids[j])
+            store_local(e.fmap[j])
+        }
+        gen(e.kids[np])
+        return
+    }
+    if k == N_CALL {
+        if e.fni >= 0 {
+            gen_args(e)
+            call_n(e.fni, len(e.kids))
+            return
+        }
+        gen_builtin(e)
+        return
+    }
+    if k == N_UNARY {
+        gen(e.kids[0])
+        if e.op == T_MINUS { e3(72, 247, 216) } else { e2(72, 131); e2(240, 1) }
+        return
+    }
+    if k == N_BINARY { gen_binary(e); return }
+    die(e.line, "internal: gen")
+}
+
+fn gen_binary(e: Node) {
+    let op = e.op
+    let a = e.kids[0]
+    let b = e.kids[1]
+    if op == T_AND or op == T_OR {
+        let l = new_label()
+        gen(a)
+        if op == T_AND { jz(l) } else { jnz(l) }
+        gen(b)
+        place(l)
+        return
+    }
+    let t = a.ty
+    let both_text = t == TT and b.ty == TT
+    if (op == T_SLASH or op == T_PERCENT) and b.k == N_NUM and b.n >= 1 and b.n <= 2147483647 {
+        gen(a)
+        if b.n == 1 {
+            if op == T_PERCENT { e2(49, 192) }
+            return
+        }
+        gen_divc(b.n, op == T_PERCENT)
+        return
+    }
+    if (op == T_PLUS and t != TT) or op == T_MINUS or op == T_STAR or (is_cmp(op) and not both_text) {
+        if is_cmp(op) {
+            gen_cmp(a, b)
+            setcc(cmp_cc(op))
+            return
+        }
+        if imm_ok(b) {
+            gen(a)
+            if op == T_PLUS { e2(72, 5); e4(b.n); return }
+            if op == T_MINUS { e2(72, 45); e4(b.n); return }
+            e3(72, 105, 192); e4(b.n)
+            return
+        }
+        gen_operands(a, b)
+        if op == T_PLUS { e3(72, 1, 200); return }
+        if op == T_MINUS { e3(72, 41, 200); return }
+        if op == T_STAR { e2(72, 15); e2(175, 193); return }
+        cmp_rax_rcx()
+        setcc(cmp_cc(op))
+        return
+    }
+    gen(a)
+    push_rax()
+    gen(b)
+    if op == T_PLUS and t == TT {
+        push_rax()
+        call_rt("rt_concat", 2)
+        return
+    }
+    if op == T_SLASH or op == T_PERCENT {
+        push_rax()
+        push_imm(e.line)
+        if op == T_SLASH { call_rt("rt_div", 3) } else { call_rt("rt_mod", 3) }
+        return
+    }
+    if op == T_STARTS or op == T_ENDS or (op == T_CONTAINS and t == TT) {
+        push_rax()
+        if op == T_STARTS { call_rt("rt_starts", 2) }
+        else if op == T_ENDS { call_rt("rt_ends", 2) }
+        else { call_rt("rt_contains_text", 2) }
+        return
+    }
+    if op == T_CONTAINS {
+        push_rax()
+        call_rt("rt_list_contains", 2)
+        return
+    }
+    if (op == T_EQ or op == T_NE) and both_text {
+        push_rax()
+        call_rt("rt_text_eq", 2)
+        if op == T_NE { e2(72, 131); e2(240, 1) }
+        return
+    }
+    if (op == T_LT or op == T_LE or op == T_GT or op == T_GE) and both_text {
+        push_rax()
+        call_rt("rt_text_cmp", 2)
+        e2(49, 201)
+        cmp_rax_rcx()
+    } else {
+        mov_rcx_rax()
+        pop_rax()
+        if op == T_PLUS { e3(72, 1, 200); return }
+        if op == T_MINUS { e3(72, 41, 200); return }
+        if op == T_STAR { e2(72, 15); e2(175, 193); return }
+        cmp_rax_rcx()
+    }
+    if op == T_EQ { setcc(CC_E) }
+    else if op == T_NE { setcc(CC_NE) }
+    else if op == T_LT { setcc(CC_L) }
+    else if op == T_LE { setcc(CC_LE) }
+    else if op == T_GT { setcc(CC_G) }
+    else { setcc(CC_GE) }
+}
+
+// value in rax goes to the target
+fn gen_store(tg: Node) {
+    if tg.k == N_IDENT {
+        if tg.glob == 1 {
+            if is_ptr_t(tg.ty) {
+                push_rax()
+                push_desc(tg.ty)
+                call_rt("rt_promote", 2)
+            }
+            store_global(tg.slot)
+        } else {
+            store_local(tg.slot)
+        }
+        return
+    }
+    if tg.k == N_FIELD {
+        push_rax()
+        gen(tg.kids[0])
+        push_rax()
+        push_imm(tg.field)
+        call_rt("rt_field_store", 3)
+        return
+    }
+    let t = tg.kids[0].ty
+    push_rax()
+    gen(tg.kids[0])
+    push_rax()
+    gen(tg.kids[1])
+    push_rax()
+    push_imm(tg.line)
+    if ty_k[t] == TY_LIST { call_rt("rt_list_set", 4) }
+    else if ty_k[t] == TY_MAP { call_rt("rt_map_set_v", 4) }
+    else { call_rt("rt_text_set", 4) }
+}
+
+fn gen_builtin(e: Node) {
+    let b = e.bi
+    let line = e.line
+    if b == B_PRINT or b == B_STR or b == B_EPRINT {
+        gen(e.kids[0])
+        push_rax()
+        push_desc(e.kids[0].ty)
+        if b == B_PRINT { call_rt("rt_print", 2) }
+        else if b == B_STR { call_rt("rt_str", 2) }
+        else { call_rt("rt_eprint", 2) }
+        return
+    }
+    if b == B_LEN {
+        gen(e.kids[0])
+        if e.kids[0].ty == TT { e3(72, 139, 0) } else { load_field(32) }
+        return
+    }
+    if b == B_CODE {
+        // code(t, i) inline: bounds check against the length word, then one byte load
+        let slow = new_label()
+        let done = new_label()
+        gen_operands(e.kids[0], e.kids[1])
+        e3(72, 59, 8)
+        jcc(CC_AE, slow)
+        e2(15, 182); e3(68, 8, 16)
+        jmp(done)
+        place(slow)
+        push_rax()
+        e1(81)
+        push_imm(line)
+        call_rt("rt_code", 3)
+        place(done)
+        return
+    }
+    if b == B_ASSERT {
+        let ok = new_label()
+        gen_jump(e.kids[0], ok, true)
+        if len(e.kids) > 1 { gen(e.kids[1]) } else { lea_data(lit("(no message)")) }
+        push_rax()
+        push_imm(line)
+        call_rt("rt_assert_fail", 2)
+        place(ok)
+        return
+    }
+    if (b == B_SHL or b == B_SHR) and e.kids[1].k == N_NUM and e.kids[1].n >= 0 and e.kids[1].n <= 63 {
+        gen(e.kids[0])
+        if b == B_SHL { e3(72, 193, 224) } else { e3(72, 193, 232) }
+        e1(e.kids[1].n)
+        return
+    }
+    if b == B_BAND and e.kids[1].k == N_NUM and e.kids[1].n == 4294967295 {
+        gen(e.kids[0])
+        e2(137, 192)    // mov eax, eax clears the top half
+        return
+    }
+    if (b == B_BAND or b == B_BOR or b == B_BXOR) and imm_ok(e.kids[1]) {
+        gen(e.kids[0])
+        e1(72)
+        if b == B_BAND { e1(37) } else if b == B_BOR { e1(13) } else { e1(53) }
+        e4(e.kids[1].n)
+        return
+    }
+    if b == B_SHL or b == B_SHR or b == B_BAND or b == B_BOR or b == B_BXOR or b == B_DIV or b == B_MOD {
+        gen_operands(e.kids[0], e.kids[1])
+        if b == B_BAND { e3(72, 33, 200); return }
+        if b == B_BOR { e3(72, 9, 200); return }
+        if b == B_BXOR { e3(72, 49, 200); return }
+        if b == B_DIV or b == B_MOD {
+            e2(72, 153)
+            e3(72, 247, 249)
+            if b == B_MOD { e3(72, 137, 208) }
+            return
+        }
+        let ok = new_label()
+        let done = new_label()
+        e2(72, 131); e2(249, 63)
+        jcc(CC_BE, ok)
+        e2(49, 192)
+        jmp(done)
+        place(ok)
+        if b == B_SHL { e3(72, 211, 224) } else { e3(72, 211, 232) }
+        place(done)
+        return
+    }
+    if b == B_LOAD or b == B_LOAD8 {
+        let x = e.kids[0]
+        let off = 0
+        if addr_off(x) {
+            off = x.kids[1].n
+            x = x.kids[0]
+        }
+        gen(x)
+        if b == B_LOAD { e3(72, 139, 128) } else { e2(72, 15); e2(182, 128) }
+        e4(off)
+        return
+    }
+    if (b == B_STORE or b == B_STORE8) and simple(e.kids[1]) {
+        let x = e.kids[0]
+        let off = 0
+        if addr_off(x) {
+            off = x.kids[1].n
+            x = x.kids[0]
+        }
+        gen(x)
+        gen_rcx(e.kids[1])
+        if b == B_STORE { e3(72, 137, 136) } else { e2(136, 136) }
+        e4(off)
+        return
+    }
+    if b == B_STORE or b == B_STORE8 {
+        gen(e.kids[0])
+        push_rax()
+        gen(e.kids[1])
+        pop_rcx()
+        if b == B_STORE { e3(72, 137, 1) } else { e2(136, 1) }
+        return
+    }
+    if b == B_ARGONBLOCK {
+        // __argon_block(prev, ref, next, x, scratch): one Argon2 block,
+        // next = P(R) ^ R (^ next when x), R = ref ^ prev; scratch holds R
+        // (bytes 0..1023) and the T copy (1024..2047). Only rax rcx rdx rsi
+        // rdi r8-r11 are used.
+        gen_args(e)
+        e1(90)          // pop rdx: scratch
+        pop_rax()       // x
+        e1(94)          // pop rsi: next
+        pop_rcx()       // ref
+        e1(95)          // pop rdi: prev
+        av_setmask(12, [3, 4, 5, 6, 7, 0, 1, 2])
+        av_setmask(13, [2, 3, 4, 5, 6, 7, 0, 1])
+        let lx = new_label()
+        let lnx = new_label()
+        let done1 = new_label()
+        let l3 = new_label()
+        e3(69, 49, 192)             // xor r8d, r8d
+        e3(72, 133, 192)            // test rax, rax
+        jcc(CC_E, lnx)
+        place(lx)
+        for q in 0..4 {
+            let o = 8 * q
+            ebs([74, 139, 132, 1]); e4(o)        // mov rax, [rcx+r8+o]
+            ebs([74, 51, 132, 7]); e4(o)         // xor rax, [rdi+r8+o]
+            ebs([74, 137, 132, 2]); e4(o)        // mov [rdx+r8+o], rax
+            ebs([74, 51, 132, 6]); e4(o)         // xor rax, [rsi+r8+o]
+            ebs([74, 137, 132, 2]); e4(1024 + o) // mov [rdx+r8+1024+o], rax
+        }
+        ebs([73, 131, 192, 32])     // add r8, 32
+        ebs([73, 129, 248]); e4(1024)     // cmp r8, 1024
+        jcc(CC_B, lx)
+        jmp(done1)
+        place(lnx)
+        for q in 0..4 {
+            let o = 8 * q
+            ebs([74, 139, 132, 1]); e4(o)
+            ebs([74, 51, 132, 7]); e4(o)
+            ebs([74, 137, 132, 2]); e4(o)
+            ebs([74, 137, 132, 2]); e4(1024 + o)
+        }
+        ebs([73, 131, 192, 32])
+        ebs([73, 129, 248]); e4(1024)
+        jcc(CC_B, lnx)
+        place(done1)
+        for k in 0..16 {
+            let v: list[num] = []
+            for j in 0..16 {
+                if k < 8 { push(v, 16 * k + j) } else { push(v, 2 * (k - 8) + 16 * shr(j, 1) + band(j, 1)) }
+            }
+            for j in 0..8 { av_ld(j, 8 * v[2 * j]) }
+            av_g(0, 2, 4, 6)
+            av_g(1, 3, 5, 7)
+            av_mov(8, 2); av_shufpd(8, 3, 1)
+            av_mov(9, 7); av_shufpd(9, 6, 1)
+            av_g(0, 8, 5, 9)
+            av_shufpd(2, 8, 0)
+            av_shufpd(8, 3, 3); av_mov(3, 8)
+            av_shufpd(7, 9, 0)
+            av_shufpd(9, 6, 3); av_mov(6, 9)
+            av_mov(8, 3); av_shufpd(8, 2, 1)
+            av_mov(9, 6); av_shufpd(9, 7, 1)
+            av_g(1, 8, 4, 9)
+            av_shufpd(3, 8, 0)
+            av_shufpd(8, 2, 3); av_mov(2, 8)
+            av_shufpd(6, 9, 0)
+            av_shufpd(9, 7, 3); av_mov(7, 9)
+            for j in 0..8 { av_st(j, 8 * v[2 * j]) }
+        }
+        e3(69, 49, 192)             // xor r8d, r8d
+        place(l3)
+        for q in 0..4 {
+            let o = 8 * q
+            ebs([74, 139, 132, 2]); e4(1024 + o)  // mov rax, [rdx+r8+1024+o]
+            ebs([74, 51, 132, 2]); e4(o)          // xor rax, [rdx+r8+o]
+            ebs([74, 137, 132, 6]); e4(o)         // mov [rsi+r8+o], rax
+        }
+        ebs([73, 131, 192, 32])
+        ebs([73, 129, 248]); e4(1024)
+        jcc(CC_B, l3)
+        e2(49, 192)                 // xor eax, eax
+        return
+    }
+    if b == B_SYSCALL {
+        gen_args(e)
+        e2(65, 89)
+        e2(65, 88)
+        e2(65, 90)
+        e1(90)
+        e1(94)
+        e1(95)
+        pop_rax()
+        e2(15, 5)
+        return
+    }
+    if b == B_CALL2 {
+        gen_args(e)
+        pop_rcx()
+        e1(90)
+        pop_rax()
+        e1(82)
+        e1(81)
+        e2(255, 208)
+        add_rsp(16)
+        return
+    }
+    if b == B_SP0 { e3(72, 139, 5); cfix(1, goff_sp0); return }
+    if b == B_HANDLERS { lea_data(handler_tab); return }
+    if b == B_NHANDLERS { imm(len(hds)); return }
+    if b == B_FILES { lea_data(files_tab); return }
+    if b == B_DESC { lea_desc(e.kids[0].ty); return }
+    if b == B_RUNTIME { lea_data(lit(runtime_src)); return }
+    // everything else is a runtime call; some take the line for errors
+    gen_args(e)
+    let n = len(e.kids)
+    if b == B_PUSH { call_rt("rt_list_push", 2); return }
+    if b == B_POP { push_imm(line); call_rt("rt_list_pop", 2); return }
+    if b == B_HAS { call_rt("rt_map_has", 2); return }
+    if b == B_REMOVE { call_rt("rt_map_remove", 2); return }
+    if b == B_KEYS { call_rt("rt_map_keys", 1); return }
+    if b == B_TONUM { call_rt("rt_to_num", 1); return }
+    if b == B_UPPER { call_rt("rt_upper", 1); return }
+    if b == B_LOWER { call_rt("rt_lower", 1); return }
+    if b == B_TRIM { call_rt("rt_trim", 1); return }
+    if b == B_HTML { call_rt("rt_html", 1); return }
+    if b == B_SPLIT { call_rt("rt_split", 2); return }
+    if b == B_JOIN { call_rt("rt_join", 2); return }
+    if b == B_SLICE { call_rt("rt_slice", 3); return }
+    if b == B_FIND {
+        if n == 3 { call_rt("rt_find_from", 3) } else { call_rt("rt_find", 2) }
+        return
+    }
+    if b == B_REPLACE { call_rt("rt_replace", 3); return }
+    if b == B_REPEAT { call_rt("rt_repeat", 2); return }
+    if b == B_REPLY { push_imm(line); call_rt("rt_reply", 2); return }
+    if b == B_SEND { call_rt("rt_send", 2); return }
+    if b == B_MUTE { call_rt("rt_mute", 2); return }
+    if b == B_KICK { call_rt("rt_kick", 1); return }
+    if b == B_NEWUSER { call_rt("rt_new_user", 2); return }
+    if b == B_NEWROOM { call_rt("rt_new_room", 1); return }
+    if b == B_DELIVER { call_rt("rt_deliver", 3); return }
+    if b == B_ENTER { call_rt("rt_enter", 2); return }
+    if b == B_EXIT { call_rt("rt_exit", 2); return }
+    if b == B_CLOCK { call_rt("rt_clock", 0); return }
+    if b == B_ABS { call_rt("rt_abs", 1); return }
+    if b == B_MIN { call_rt("rt_min", 2); return }
+    if b == B_MAX { call_rt("rt_max", 2); return }
+    if b == B_ARGS { call_rt("rt_args", 0); return }
+    if b == B_READFILE { push_imm(line); call_rt("rt_read_file", 2); return }
+    if b == B_WRITEFILE { push_imm(line); call_rt("rt_write_file", 3); return }
+    if b == B_WRITEBIN { push_imm(line); call_rt("rt_write_bin", 4); return }
+    if b == B_CODE { push_imm(line); call_rt("rt_code", 3); return }
+    if b == B_CHR { call_rt("rt_chr", 1); return }
+    if b == B_QUIT { call_rt("rt_quit", 1); return }
+    if b == B_SOCKLISTEN { push_imm(line); call_rt("rt_sock_listen", 2); return }
+    if b == B_SOCKCONNECT { call_rt("rt_sock_connect", 1); return }
+    if b == B_SOCKACCEPT { call_rt("rt_sock_accept", 1); return }
+    if b == B_SOCKREAD { call_rt("rt_sock_read", 2); return }
+    if b == B_SOCKWRITE { call_rt("rt_sock_write", 2); return }
+    if b == B_SOCKCLOSE { call_rt("rt_sock_close", 1); return }
+    if b == B_ARENABEGIN { call_rt("rt_enter_h", 0); return }
+    if b == B_ARENAEND { call_rt("rt_arena_end", 0); return }
+    die(line, "internal: builtin {builtin_names[b]} has no code ({n} args)")
+}
+
+// ---------- statements ----------
+fn gen_stmt(s: Node) {
+    let k = s.k
+    if k == N_LET {
+        gen(s.kids[len(s.kids) - 1])
+        store_local(s.slot)
+        return
+    }
+    if k == N_ASSIGN and s.op != T_ASSIGN and s.kids[0].k == N_IDENT and s.kids[0].ty != TT and s.kids[0].glob == 0 and imm_ok(s.kids[1]) and s.kids[1].n != -2147483648 {
+        let tg = s.kids[0]
+        let v = s.kids[1].n
+        if s.op == T_MINUSEQ { v = 0 - v }
+        if v == 1 { inc_local(tg.slot); return }
+        let r = sreg(tg.slot)
+        if r >= 0 { e3(rex_b(r), 129, 192 + rlo(r)) } else { e3(72, 129, 133); e4(slot_disp(tg.slot)) }
+        e4(v)
+        return
+    }
+    if k == N_ASSIGN and s.op != T_ASSIGN and s.kids[0].k == N_IDENT and s.kids[0].ty != TT {
+        let tg = s.kids[0]
+        gen(s.kids[1])
+        let o = 1
+        if s.op == T_MINUSEQ { o = 41 }
+        if tg.glob == 1 {
+            e3(72, o, 5)
+            cfix(1, 8 * tg.slot)
+        } else {
+            addsub_local(tg.slot, o)
+        }
+        return
+    }
+    if k == N_ASSIGN and s.op != T_ASSIGN and s.kids[0].k == N_INDEX and s.kids[0].ty == TN and ty_k[s.kids[0].kids[0].ty] == TY_MAP {
+        // m[k] += d on a num-valued map: one fused runtime call instead
+        // of a get (a probe) plus a set (another probe). Evaluation
+        // order matches the generic path below: value, container, key.
+        let tg = s.kids[0]
+        gen(s.kids[1])
+        if s.op == T_MINUSEQ { e3(72, 247, 216) }
+        push_rax()
+        gen(tg.kids[0])
+        push_rax()
+        gen(tg.kids[1])
+        push_rax()
+        push_imm(tg.line)
+        call_rt("rt_map_add_v", 4)
+        return
+    }
+    if k == N_ASSIGN {
+        let tg = s.kids[0]
+        gen(s.kids[1])
+        if s.op != T_ASSIGN {
+            push_rax()
+            gen(tg)
+            if tg.ty == TT {
+                pop_rcx()
+                push_rax()
+                e1(81)
+                call_rt("rt_concat", 2)
+            } else {
+                pop_rcx()
+                if s.op == T_PLUSEQ { e3(72, 1, 200) } else { e3(72, 41, 200) }
+            }
+        }
+        gen_store(tg)
+        return
+    }
+    if k == N_IF {
+        let lelse = new_label()
+        let lend = new_label()
+        gen_jump(s.kids[0], lelse, false)
+        gen_block(s.kids[1])
+        if len(s.kids) > 2 {
+            jmp(lend)
+            place(lelse)
+            gen_block(s.kids[2])
+        } else {
+            place(lelse)
+        }
+        place(lend)
+        return
+    }
+    if k == N_WHILE {
+        let top = new_label()
+        let lend = new_label()
+        let lcont = new_label()
+        let ar = arena_loop(s, s.kids[1])
+        place(top)
+        gen_jump(s.kids[0], lend, false)
+        push(brk_labs, lend)
+        push(cont_labs, lcont)
+        push(loop_out, arena_depth)
+        if ar {
+            call_rt("rt_enter_h", 0)
+            arena_depth += 1
+        }
+        push(loop_in, arena_depth)
+        gen_block(s.kids[1])
+        pop(brk_labs)
+        pop(cont_labs)
+        pop(loop_out)
+        pop(loop_in)
+        place(lcont)
+        if ar {
+            call_rt("rt_leave_h", 0)
+            arena_depth -= 1
+        }
+        jmp(top)
+        place(lend)
+        return
+    }
+    if k == N_FOR or k == N_FORRANGE {
+        let top = new_label()
+        let lcont = new_label()
+        let lend = new_label()
+        if k == N_FOR {
+            gen(s.kids[0])
+            if ty_k[s.kids[0].ty] == TY_MAP {
+                push_rax()
+                call_rt("rt_map_keys", 1)
+            }
+            store_local(s.slot2)
+            e2(49, 192)
+            store_local(s.slot3)
+            place(top)
+            load_local(s.slot3)
+            load_rcx_local(s.slot2)
+            e2(72, 59); e2(65, 32)
+            jcc(CC_GE, lend)
+            e2(72, 139); e2(73, 48)
+            e2(72, 139); e2(4, 193)
+        } else {
+            gen(s.kids[0])
+            store_local(s.slot3)
+            gen(s.kids[1])
+            store_local(s.slot2)
+            place(top)
+            load_local(s.slot3)
+            cmp_rax_local(s.slot2)
+            jcc(CC_GE, lend)
+        }
+        store_local(s.slot)
+        let body = s.kids[len(s.kids) - 1]
+        let ar = arena_loop(s, body)
+        push(brk_labs, lend)
+        push(cont_labs, lcont)
+        push(loop_out, arena_depth)
+        if ar {
+            call_rt("rt_enter_h", 0)
+            arena_depth += 1
+        }
+        push(loop_in, arena_depth)
+        gen_block(body)
+        pop(brk_labs)
+        pop(cont_labs)
+        pop(loop_out)
+        pop(loop_in)
+        place(lcont)
+        if ar {
+            call_rt("rt_leave_h", 0)
+            arena_depth -= 1
+        }
+        inc_local(s.slot3)
+        jmp(top)
+        place(lend)
+        return
+    }
+    if k == N_RETURN {
+        if len(s.kids) > 0 { gen(s.kids[0]) }
+        if arena_depth > 0 {
+            push_rax()
+            leave_arenas(arena_depth)
+            pop_rax()
+        }
+        jmp(ret_lab)
+        return
+    }
+    if k == N_BREAK {
+        leave_arenas(arena_depth - loop_out[len(loop_out) - 1])
+        jmp(brk_labs[len(brk_labs) - 1])
+        return
+    }
+    if k == N_CONTINUE {
+        leave_arenas(arena_depth - loop_in[len(loop_in) - 1])
+        jmp(cont_labs[len(cont_labs) - 1])
+        return
+    }
+    if k == N_EXPR { gen(s.kids[0]); return }
+    if k == N_BLOCK { gen_block(s); return }
+    die(s.line, "internal: gen_stmt")
+}
+
+fn gen_block(b: Node) {
+    for s in b.kids { gen_stmt(s) }
+}
+
+fn gen_body(np: num, nslots: num, body: Node) {
+    e1(85)
+    e3(72, 137, 229)
+    cur_np = np
+    slot_reg = []
+    pick_regs(nslots, body)
+    let nr = len(used_regs)
+    let frame = 8 * (nslots - np + nr)
+    if frame % 16 != 0 { frame += 8 }
+    if frame > 0 { e3(72, 129, 236); e4(frame) }
+    // save the registers this function uses, below its stack variables
+    for i in 0..nr {
+        let r = used_regs[i]
+        e3(rex_r(r), 137, 128 + 5 + 8 * rlo(r))
+        e4(-8 * (nslots - np + 1 + i))
+    }
+    // parameters that got a register are loaded into it
+    for i in 0..np {
+        let r = slot_reg[i]
+        if r >= 0 {
+            e3(rex_r(r), 139, 128 + 5 + 8 * rlo(r))
+            e4(16 + 8 * (np - 1 - i))
+        }
+    }
+    ret_lab = new_label()
+    gen_block(body)
+    place(ret_lab)
+    for i in 0..nr {
+        let r = used_regs[i]
+        e3(rex_r(r), 139, 128 + 5 + 8 * rlo(r))
+        e4(-8 * (nslots - np + 1 + i))
+    }
+    slot_reg = []
+    e3(72, 137, 236)
+    e1(93)
+    e1(195)
+}
+
+// ---------- program ----------
+fn gen_program() -> list[num] {
+    let ng = len(globs)
+    for g in 0..ng { d8(0) }
+    goff_sp0 = len(data)
+    d8(0)
+    // file names, for runtime errors
+    let names: list[num] = []
+    for f in file_names { push(names, lit(f)) }
+    dalign()
+    files_tab = len(data)
+    for o in names { dfix(1, o) }
+    // handler table: kind, room, command, function
+    let hnames: list[num] = []
+    for h in hds {
+        let r = 0
+        let c = 0
+        if len(h.room) > 0 { r = lit(h.room) }
+        if len(h.cmd) > 0 { c = lit(h.cmd) }
+        push(hnames, r)
+        push(hnames, c)
+    }
+    dalign()
+    handler_tab = len(data)
+    for i in 0..len(hds) {
+        d8(hds[i].kind)
+        if hnames[2 * i] > 0 { dfix(1, hnames[2 * i]) } else { d8(0) }
+        if hnames[2 * i + 1] > 0 { dfix(1, hnames[2 * i + 1]) } else { d8(0) }
+        dfix(4, len(fns) + i)
+    }
+    for i in 0..len(fns) + len(hds) { push(fn_addr, -1) }
+
+    // entry
+    e3(72, 137, 224)
+    e3(72, 137, 5)
+    cfix(1, goff_sp0)
+    e1(85)
+    e3(72, 137, 229)
+    for g in 0..ng {
+        if globs[g].raw {
+            gen(globs[g].init)
+            store_global(g)
+        }
+    }
+    call_rt("rt_init", 0)
+    for g in 0..ng {
+        if not globs[g].raw {
+            gen(globs[g].init)
+            store_global(g)
+        }
+    }
+    if has(fn_idx, "main") { call_n(fn_idx["main"], 0) }
+    call_rt("rt_finish", 0)
+    e2(49, 255)
+    imm(231)
+    e2(15, 5)
+
+    find_mut()
+    for i in 0..len(fns) {
+        let f = fns[i]
+        fn_addr[i] = len(code)
+        fn_raw = f.raw
+        gen_body(len(f.pnames), f.nslots, f.body)
+    }
+    for i in 0..len(hds) {
+        let h = hds[i]
+        fn_addr[len(fns) + i] = len(code)
+        fn_raw = false
+        gen_body(2, h.nslots, h.body)
+    }
+    emit_descs()
+    dalign()
+
+    // resolve
+    for i in 0..len(jfix_pos) {
+        let p = jfix_pos[i]
+        put4(code, p, lab_pos[jfix_lab[i]] - (p + 4))
+    }
+    drop_unused()
+    let code_base = BASE + HDR
+    let data_file = HDR + len(code)
+    while data_file % 16 != 0 { data_file += 1 }
+    // the data is mapped one page above where its file offset would put it,
+    // so it never shares a page with code: writes to globals next to running
+    // code make the processor throw away work it fetched (and W^X holds)
+    let data_base = BASE + 4096 + data_file
+    for i in 0..len(cfix_pos) {
+        let p = cfix_pos[i]
+        let kd = cfix_kind[i]
+        let v = cfix_val[i]
+        let target = 0
+        if kd == 1 { target = data_base + v }
+        else if kd == 2 { target = data_base + desc_off[v] }
+        else { target = code_base + fn_addr[v] }
+        put4(code, p, target - (code_base + p + 4))
+    }
+    for i in 0..len(dfix_pos) {
+        let kd = dfix_kind[i]
+        let v = dfix_val[i]
+        let target = 0
+        if kd == 1 { target = data_base + v }
+        else if kd == 2 { target = data_base + desc_off[v] }
+        else { target = code_base + fn_addr[v] }
+        put8(data, dfix_pos[i], target)
+    }
+
+    // ELF: a read+execute segment for the header and code, a read+write one for data
+    let out: list[num] = []
+    let hdr = [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for x in hdr { push(out, x) }
+    push(out, 2); push(out, 0)
+    push(out, 62); push(out, 0)
+    pu(out, 1, 4)
+    pu(out, code_base, 8)
+    pu(out, 64, 8)
+    pu(out, 0, 8)
+    pu(out, 0, 4)
+    pu(out, 64, 2)
+    pu(out, 56, 2)
+    pu(out, 2, 2)
+    pu(out, 64, 2)
+    pu(out, 0, 2)
+    pu(out, 0, 2)
+    let code_end = HDR + len(code)
+    pu(out, 1, 4)
+    pu(out, 5, 4)
+    pu(out, 0, 8)
+    pu(out, BASE, 8)
+    pu(out, BASE, 8)
+    pu(out, code_end, 8)
+    pu(out, code_end, 8)
+    pu(out, 4096, 8)
+    pu(out, 1, 4)
+    pu(out, 6, 4)
+    pu(out, data_file, 8)
+    pu(out, data_base, 8)
+    pu(out, data_base, 8)
+    pu(out, len(data), 8)
+    pu(out, len(data), 8)
+    pu(out, 4096, 8)
+    for x in code { push(out, x) }
+    while len(out) < data_file { push(out, 0) }
+    for x in data { push(out, x) }
+    return out
+}
+
+// Keep only the functions the program can reach from its entry code and its
+// handlers, so a small program does not carry the whole runtime.
+fn drop_unused() {
+    let nf = len(fns) + len(hds)
+    if nf == 0 { return }
+    let start: list[num] = []
+    let stop: list[num] = []
+    push(start, 0)
+    push(stop, fn_addr[0])
+    for i in 0..nf {
+        push(start, fn_addr[i])
+        if i + 1 < nf { push(stop, fn_addr[i + 1]) } else { push(stop, len(code)) }
+    }
+    // owner of each code fixup: 0 = entry code, i + 1 = function i
+    let owner: list[num] = []
+    let o = 0
+    for i in 0..len(cfix_pos) {
+        while cfix_pos[i] >= stop[o] { o += 1 }
+        push(owner, o)
+    }
+    let keep: list[bool] = [true]
+    for i in 0..nf { push(keep, i >= len(fns)) }
+    let work: list[num] = [0]
+    for i in len(fns)..nf { push(work, i + 1) }
+    let callees: list[list[num]] = []
+    for i in 0..nf + 1 {
+        let l: list[num] = []
+        push(callees, l)
+    }
+    for i in 0..len(cfix_pos) {
+        if cfix_kind[i] == 3 { push(callees[owner[i]], cfix_val[i] + 1) }
+    }
+    while len(work) > 0 {
+        let f = pop(work)
+        for c in callees[f] {
+            if not keep[c] {
+                keep[c] = true
+                push(work, c)
+            }
+        }
+    }
+    // move the kept functions down in place
+    let nstart: list[num] = []
+    let w = 0
+    for f in 0..nf + 1 {
+        push(nstart, w)
+        if keep[f] {
+            for p in start[f]..stop[f] {
+                code[w] = code[p]
+                w += 1
+            }
+        }
+    }
+    while len(code) > w { pop(code) }
+    let npos: list[num] = []
+    let nkind: list[num] = []
+    let nval: list[num] = []
+    for i in 0..len(cfix_pos) {
+        let f = owner[i]
+        if keep[f] {
+            push(npos, cfix_pos[i] - start[f] + nstart[f])
+            push(nkind, cfix_kind[i])
+            push(nval, cfix_val[i])
+        }
+    }
+    for i in 0..nf {
+        if keep[i + 1] { fn_addr[i] = nstart[i + 1] } else { fn_addr[i] = -1 }
+    }
+    cfix_pos = npos
+    cfix_kind = nkind
+    cfix_val = nval
+}
+
+fn pu(out: list[num], v: num, n: num) {
+    for i in 0..n { push(out, band(shr(v, 8 * i), 255)) }
+}
+
+// "address name" lines for profilers
+fn symbol_map() -> text {
+    let s = ""
+    for i in 0..len(fns) {
+        if fn_addr[i] >= 0 { s += "{BASE + HDR + fn_addr[i]} {fns[i].name}\n" }
+    }
+    for i in 0..len(hds) { s += "{BASE + HDR + fn_addr[len(fns) + i]} on_{i}\n" }
+    return s
+}

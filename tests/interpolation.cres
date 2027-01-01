@@ -1,0 +1,8 @@
+fn main() {
+    let short = "fox"
+    print("before {short} after {123}")
+    let long = repeat("abcdefghij", 16)
+    print("{long}")
+    print("{long}{long}{long}")
+    print("{short}")
+}

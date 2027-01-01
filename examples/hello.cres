@@ -1,0 +1,4 @@
+// The smallest Crescent program.
+fn main() {
+    print("Hello, world!")
+}

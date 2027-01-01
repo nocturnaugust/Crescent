@@ -1,0 +1,1244 @@
+// The Crescent runtime, written in Crescent (raw mode: num and pointers mix,
+// and the __ intrinsics are allowed). The compiler appends it to every program.
+//
+// Layouts (all words are 8 bytes):
+//   text   [len][flags: bit0 region, bit1 literal, hash << 32][bytes..., 0]
+//   object [flags: bit0 region][descriptor][epoch][forward] then:
+//     list   [len @32][cap @40][items @48]
+//     map    [len @32][n @40][cap @48][entries @56][index @64][index cap @72]
+//     record fields from @32
+//   descriptor [kind][elem][nfields][name][field types...][field names...]
+//     kinds: 0 void, 1 num, 2 bool, 3 text, 4 list, 5 map, 6 record
+//   handler table entry [kind][room text or 0][command text or 0][function]
+// Region 0 lives for the whole run. Region 1 is the handler arena, emptied
+// when the outermost handler returns. Region 0 never points into region 1:
+// stores that would break that copy the value out first (rt_promote).
+
+let rt_h0 = 0
+let rt_h0end = 0
+let rt_h1lo = 0
+let rt_h1 = 0
+let rt_h1end = 0
+let rt_h1hw = 0
+let rt_region = 0
+let rt_depth = 0
+let rt_out = 0
+let rt_outn = 0
+let rt_epoch = 0
+let rt_msg = 0
+let rt_uid = 1
+let rt_rid = 1
+let rt_ts = 0
+let rt_nb = 0
+let rt_psb = 0
+let rt_dtext = 0
+let rt_dltext = 0
+let rt_duser = 0
+let rt_droom = 0
+let rt_dmsg = 0
+
+fn rt_d_text(x: text) -> num { return __desc(x) }
+fn rt_d_ltext(x: list[text]) -> num { return __desc(x) }
+fn rt_d_user(x: user) -> num { return __desc(x) }
+fn rt_d_room(x: room) -> num { return __desc(x) }
+fn rt_d_msg(x: message) -> num { return __desc(x) }
+
+fn rt_mmap(n: num) -> num {
+    let p = __syscall(9, 0, n, 3, 16418, -1, 0)
+    if p < 0 and p > -4096 {
+        let m: num = "runtime error: out of memory\n"
+        __syscall(1, 2, m + 16, 29, 0, 0, 0)
+        __syscall(231, 1, 0, 0, 0, 0, 0)
+    }
+    return p
+}
+
+fn rt_init() {
+    rt_h0 = rt_mmap(8589934592)
+    rt_h0end = rt_h0 + 8589934592
+    rt_h1lo = rt_mmap(4294967296)
+    rt_h1 = rt_h1lo
+    rt_h1end = rt_h1lo + 4294967296
+    rt_out = rt_alloc_in(0, 65536)
+    rt_ts = rt_alloc_in(0, 16)
+    rt_nb = rt_alloc_in(0, 32)
+    rt_psb = rt_sb_new_in(0)
+    rt_dtext = rt_d_text(0)
+    rt_dltext = rt_d_ltext(0)
+    rt_duser = rt_d_user(0)
+    rt_droom = rt_d_room(0)
+    rt_dmsg = rt_d_msg(0)
+}
+
+fn rt_finish() { rt_flush() }
+
+// ---------- memory ----------
+fn rt_alloc_in(r: num, n: num) -> num {
+    n = band(n + 15, -16)
+    if r == 0 {
+        let p = rt_h0
+        rt_h0 = p + n
+        if rt_h0 > rt_h0end { rt_fail(0, "out of memory") }
+        return p
+    }
+    let q = rt_h1
+    rt_h1 = q + n
+    if rt_h1 > rt_h1end { rt_fail(0, "out of memory") }
+    return q
+}
+fn rt_alloc(n: num) -> num { return rt_alloc_in(rt_region, n) }
+
+fn rt_enter_h() {
+    rt_depth += 1
+    rt_region = 1
+}
+fn rt_leave_h() {
+    rt_depth -= 1
+    if rt_depth == 0 {
+        let used = rt_h1 - rt_h1lo
+        if used > rt_h1hw { rt_h1hw = used }
+        if used > 16777216 {
+            __syscall(28, rt_h1lo + 1048576, used - 1048576, 4, 0, 0, 0)
+            rt_h1hw = 1048576
+        } else if rt_h1hw > 4194304 and used <= 1048576 {
+            // Watermark trim with hysteresis: the arena grew past 4 MiB at
+            // some point, and this pass came in under 1 MiB, so the load
+            // that grew it has drained. Hand the pages above the 1 MiB
+            // keep back to the OS. Sustained heavy passes (used stays
+            // high) never reach this branch, so a hot loop cannot thrash
+            // grab/release; the 1 MiB keep means a steady small workload
+            // never re-faults its working set either.
+            __syscall(28, rt_h1lo + 1048576, rt_h1hw - 1048576, 4, 0, 0, 0)
+            rt_h1hw = used
+        }
+        rt_h1 = rt_h1lo
+        rt_region = 0
+    }
+}
+fn rt_arena_end() {
+    if rt_depth > 0 { rt_leave_h() }
+}
+
+fn rt_memcpy(d: num, s: num, n: num) {
+    let i = 0
+    while i + 8 <= n {
+        __store(d + i, __load(s + i))
+        i += 8
+    }
+    while i < n {
+        __store8(d + i, __load8(s + i))
+        i += 1
+    }
+}
+fn rt_memeq(p: num, q: num, n: num) -> bool {
+    let i = 0
+    while i + 8 <= n {
+        if __load(p + i) != __load(q + i) { return false }
+        i += 8
+    }
+    while i < n {
+        if __load8(p + i) != __load8(q + i) { return false }
+        i += 1
+    }
+    return true
+}
+
+// ---------- output and errors ----------
+fn rt_write_all(fd: num, p: num, n: num) {
+    while n > 0 {
+        let w = __syscall(1, fd, p, n, 0, 0, 0)
+        if w <= 0 { return }
+        p += w
+        n -= w
+    }
+}
+fn rt_flush() {
+    rt_write_all(1, rt_out, rt_outn)
+    rt_outn = 0
+}
+fn rt_out_bytes(p: num, n: num) {
+    if rt_outn + n > 65536 {
+        rt_flush()
+        if n > 65536 {
+            rt_write_all(1, p, n)
+            return
+        }
+    }
+    rt_memcpy(rt_out + rt_outn, p, n)
+    rt_outn += n
+}
+fn rt_out_byte(c: num) {
+    if rt_outn >= 65536 { rt_flush() }
+    __store8(rt_out + rt_outn, c)
+    rt_outn += 1
+}
+fn rt_out_text(t: num) { rt_out_bytes(t + 16, __load(t)) }
+
+fn rt_fail(line: num, msg: text) {
+    rt_flush()
+    let sb = rt_sb_new()
+    if line >= 1000000 {
+        rt_sb_text(sb, "runtime error (")
+        rt_sb_text(sb, __load(__files() + 8 * __div(line, 1000000)))
+        rt_sb_byte(sb, 58)
+        rt_sb_num(sb, __mod(line, 1000000))
+        rt_sb_text(sb, "): ")
+    } else if line > 0 {
+        rt_sb_text(sb, "runtime error (line ")
+        rt_sb_num(sb, line)
+        rt_sb_text(sb, "): ")
+    } else {
+        rt_sb_text(sb, "runtime error: ")
+    }
+    rt_sb_text(sb, msg)
+    rt_sb_byte(sb, 10)
+    rt_write_all(2, __load(sb) + 16, __load(sb + 8))
+    __syscall(231, 1, 0, 0, 0, 0, 0)
+}
+
+fn rt_quit(c: num) {
+    rt_flush()
+    __syscall(231, c, 0, 0, 0, 0, 0)
+}
+
+// ---------- text ----------
+fn rt_text_new_in(r: num, n: num) -> num {
+    let t = rt_alloc_in(r, 17 + n)
+    __store(t, n)
+    __store(t + 8, r)
+    __store8(t + 16 + n, 0)
+    return t
+}
+fn rt_text_from(p: num, n: num) -> num {
+    let t = rt_text_new_in(rt_region, n)
+    rt_memcpy(t + 16, p, n)
+    return t
+}
+fn rt_cstr(p: num) -> num {
+    let n = 0
+    while __load8(p + n) != 0 { n += 1 }
+    return rt_text_from(p, n)
+}
+fn rt_hash(t: num) -> num {
+    let f = __load(t + 8)
+    let h = shr(f, 32)
+    if h != 0 { return h }
+    h = 2166136261
+    let p = t + 16
+    let n = __load(t)
+    for i in 0..n {
+        h = band(bxor(h, __load8(p + i)) * 16777619, 4294967295)
+    }
+    if h == 0 { h = 1 }
+    __store(t + 8, bor(f, shl(h, 32)))
+    return h
+}
+fn rt_text_eq(a: num, b: num) -> bool {
+    if a == b { return true }
+    let n = __load(a)
+    if n != __load(b) { return false }
+    let fa = __load(a + 8)
+    let fb = __load(b + 8)
+    if band(fa, 2) != 0 and band(fb, 2) != 0 { return false }
+    let ha = shr(fa, 32)
+    let hb = shr(fb, 32)
+    if ha != 0 and hb != 0 and ha != hb { return false }
+    return rt_memeq(a + 16, b + 16, n)
+}
+fn rt_text_cmp(a: num, b: num) -> num {
+    let la = __load(a)
+    let lb = __load(b)
+    let n = la
+    if lb < n { n = lb }
+    for i in 0..n {
+        let x = __load8(a + 16 + i)
+        let y = __load8(b + 16 + i)
+        if x != y {
+            if x < y { return -1 }
+            return 1
+        }
+    }
+    if la < lb { return -1 }
+    if la > lb { return 1 }
+    return 0
+}
+fn rt_concat(a: num, b: num) -> num {
+    let la = __load(a)
+    if la == 0 { return b }
+    let lb = __load(b)
+    if lb == 0 { return a }
+    let t = rt_text_new_in(rt_region, la + lb)
+    rt_memcpy(t + 16, a + 16, la)
+    rt_memcpy(t + 16 + la, b + 16, lb)
+    return t
+}
+
+// text builders: [buffer][len][cap][region]; the buffer is shaped like a text
+let rt_sbfree = 0
+fn rt_sb_new_in(r: num) -> num {
+    let sb = rt_sbfree
+    if sb != 0 { rt_sbfree = __load(sb) } else { sb = rt_alloc_in(0, 32) }
+    // 80 bytes from the region's bump pointer (rt_alloc_in, inlined)
+    let b = 0
+    if r == 0 {
+        b = rt_h0
+        rt_h0 = b + 80
+        if rt_h0 > rt_h0end { rt_fail(0, "out of memory") }
+    } else {
+        b = rt_h1
+        rt_h1 = b + 80
+        if rt_h1 > rt_h1end { rt_fail(0, "out of memory") }
+    }
+    __store(sb, b)
+    __store(sb + 8, 0)
+    __store(sb + 16, 63)
+    __store(sb + 24, r)
+    return sb
+}
+fn rt_sb_new() -> num { return rt_sb_new_in(rt_region) }
+fn rt_sb_need(sb: num, n: num) {
+    let l = __load(sb + 8)
+    let cap = __load(sb + 16)
+    if l + n <= cap { return }
+    let nc = cap * 2 + 1
+    while nc < l + n { nc = nc * 2 }
+    let nb = rt_alloc_in(__load(sb + 24), 17 + nc)
+    rt_memcpy(nb + 16, __load(sb) + 16, l)
+    __store(sb, nb)
+    __store(sb + 16, nc)
+}
+fn rt_sb_put(sb: num, p: num, n: num) {
+    let l = __load(sb + 8)
+    if l + n > __load(sb + 16) { rt_sb_need(sb, n) }
+    let d = __load(sb) + 16 + l
+    let i = 0
+    while i + 8 <= n {
+        __store(d + i, __load(p + i))
+        i += 8
+    }
+    while i < n {
+        __store8(d + i, __load8(p + i))
+        i += 1
+    }
+    __store(sb + 8, l + n)
+}
+fn rt_sb_byte(sb: num, c: num) {
+    rt_sb_need(sb, 1)
+    let l = __load(sb + 8)
+    __store8(__load(sb) + 16 + l, c)
+    __store(sb + 8, l + 1)
+}
+fn rt_sb_text(sb: num, t: num) {
+    let n = __load(t)
+    let l = __load(sb + 8)
+    if l + n > __load(sb + 16) { rt_sb_need(sb, n) }
+    let d = __load(sb) + 16 + l
+    let p = t + 16
+    let i = 0
+    while i + 8 <= n {
+        __store(d + i, __load(p + i))
+        i += 8
+    }
+    while i < n {
+        __store8(d + i, __load8(p + i))
+        i += 1
+    }
+    __store(sb + 8, l + n)
+}
+fn rt_sb_num(sb: num, n: num) {
+    // digits right to left, on the negative side so the smallest number works too
+    let p = rt_nb + 24
+    let x = n
+    if x > 0 { x = 0 - x }
+    while true {
+        let q = x / 10
+        p -= 1
+        __store8(p, 48 + q * 10 - x)
+        x = q
+        if x == 0 { break }
+    }
+    if n < 0 {
+        p -= 1
+        __store8(p, 45)
+    }
+    let k = rt_nb + 24 - p
+    let l = __load(sb + 8)
+    if l + k > __load(sb + 16) { rt_sb_need(sb, k) }
+    let d = __load(sb) + 16 + l
+    for i in 0..k { __store8(d + i, __load8(p + i)) }
+    __store(sb + 8, l + k)
+}
+fn rt_sb_val(sb: num, v: num, d: num) {
+    let k = __load(d)
+    if k == 3 { rt_sb_text(sb, v) } else if k == 1 { rt_sb_num(sb, v) } else { rt_fmt(sb, v, d, true, 0) }
+}
+fn rt_sb_done(sb: num) -> num {
+    let b = __load(sb)
+    let n = __load(sb + 8)
+    __store(b, n)
+    __store(b + 8, __load(sb + 24))
+    __store8(b + 16 + n, 0)
+    // give back the unused tail when the buffer was the last allocation
+    let end = b + band(17 + __load(sb + 16) + 15, -16)
+    let tail = b + band(17 + n + 15, -16)
+    if __load(sb + 24) == 0 {
+        if rt_h0 == end { rt_h0 = tail }
+    } else if rt_h1 == end {
+        rt_h1 = tail
+    }
+    __store(sb, rt_sbfree)
+    rt_sbfree = sb
+    return b
+}
+
+fn rt_fmt(sb: num, v: num, d: num, top: bool, depth: num) {
+    if depth > 24 {
+        rt_sb_text(sb, "...")
+        return
+    }
+    let k = __load(d)
+    if k == 0 { rt_sb_text(sb, "void"); return }
+    if k == 1 { rt_sb_num(sb, v); return }
+    if k == 2 {
+        if v != 0 { rt_sb_text(sb, "true") } else { rt_sb_text(sb, "false") }
+        return
+    }
+    if k == 3 {
+        if not top { rt_sb_byte(sb, 34) }
+        rt_sb_text(sb, v)
+        if not top { rt_sb_byte(sb, 34) }
+        return
+    }
+    if k == 4 {
+        rt_sb_byte(sb, 91)
+        let n = __load(v + 32)
+        let items = __load(v + 48)
+        let el = __load(d + 8)
+        for i in 0..n {
+            if i > 0 { rt_sb_text(sb, ", ") }
+            rt_fmt(sb, __load(items + 8 * i), el, false, depth + 1)
+        }
+        rt_sb_byte(sb, 93)
+        return
+    }
+    if k == 5 {
+        rt_sb_byte(sb, 123)
+        let n = __load(v + 40)
+        let ents = __load(v + 56)
+        let el = __load(d + 8)
+        let first = true
+        for i in 0..n {
+            let key = __load(ents + 16 * i)
+            if key != 0 {
+                if not first { rt_sb_text(sb, ", ") }
+                first = false
+                rt_sb_byte(sb, 34)
+                rt_sb_text(sb, key)
+                rt_sb_text(sb, "\": ")
+                rt_fmt(sb, __load(ents + 16 * i + 8), el, false, depth + 1)
+            }
+        }
+        rt_sb_byte(sb, 125)
+        return
+    }
+    let nf = __load(d + 16)
+    rt_sb_text(sb, __load(d + 24))
+    rt_sb_text(sb, " \{")
+    for i in 0..nf {
+        if i > 0 { rt_sb_text(sb, ", ") }
+        rt_sb_text(sb, __load(d + 32 + 8 * (nf + i)))
+        rt_sb_text(sb, ": ")
+        rt_fmt(sb, __load(v + 32 + 8 * i), __load(d + 32 + 8 * i), false, depth + 1)
+    }
+    rt_sb_byte(sb, 125)
+}
+
+fn rt_print(v: num, d: num) {
+    if __load(d) == 3 {
+        rt_out_text(v)
+        rt_out_byte(10)
+        return
+    }
+    __store(rt_psb + 8, 0)
+    rt_fmt(rt_psb, v, d, true, 0)
+    rt_sb_byte(rt_psb, 10)
+    rt_out_bytes(__load(rt_psb) + 16, __load(rt_psb + 8))
+}
+fn rt_str(v: num, d: num) -> num {
+    if __load(d) == 3 { return v }
+    let sb = rt_sb_new()
+    rt_fmt(sb, v, d, true, 0)
+    return rt_sb_done(sb)
+}
+fn rt_eprint(v: num, d: num) {
+    let t = rt_str(v, d)
+    rt_flush()
+    rt_write_all(2, t + 16, __load(t))
+    let nl: num = "\n"
+    rt_write_all(2, nl + 16, 1)
+}
+
+// ---------- text library ----------
+fn rt_ws(c: num) -> bool { return c == 32 or c == 9 or c == 10 or c == 13 }
+fn rt_starts(a: num, b: num) -> bool {
+    let n = __load(b)
+    return n <= __load(a) and rt_memeq(a + 16, b + 16, n)
+}
+fn rt_ends(a: num, b: num) -> bool {
+    let n = __load(b)
+    let la = __load(a)
+    return n <= la and rt_memeq(a + 16 + la - n, b + 16, n)
+}
+fn rt_find(t: num, s: num) -> num { return rt_find_from(t, s, 0) }
+// Looks at eight positions at a time: a word of text xor'd with the first byte
+// of s repeated has a zero byte exactly where that byte occurs, and or-ing in
+// the same test for the second byte (one position on) leaves a zero byte only
+// where both match, so common first bytes like '<' cost nothing extra.
+fn rt_find_from(t: num, s: num, from: num) -> num {
+    let n = __load(s)
+    let lt = __load(t)
+    let i = from
+    if i < 0 { i = 0 }
+    if i > lt { return -1 }
+    if n == 0 { return i }
+    let last = lt - n
+    if i > last { return -1 }
+    let c0 = __load8(s + 16)
+    let q = s + 16
+    let p = t + 16
+    let ones = 72340172838076673
+    let hi = shl(ones, 7)
+    let pat = c0 * ones
+    if n >= 2 {
+        let pat1 = __load8(s + 17) * ones
+        while i + 9 <= lt {
+            let v = bor(bxor(__load(p + i), pat), bxor(__load(p + i + 1), pat1))
+            if band(band(v - ones, bxor(v, -1)), hi) != 0 {
+                let e = i + 8
+                while i < e {
+                    if i > last { return -1 }
+                    if __load8(p + i) == c0 and rt_memeq(p + i, q, n) { return i }
+                    i += 1
+                }
+            } else {
+                i += 8
+            }
+            if i > last { return -1 }
+        }
+    } else {
+        while i + 8 <= lt {
+            let v = bxor(__load(p + i), pat)
+            if band(band(v - ones, bxor(v, -1)), hi) != 0 {
+                let e = i + 8
+                while i < e {
+                    if __load8(p + i) == c0 { return i }
+                    i += 1
+                }
+            }
+            i += 8
+        }
+    }
+    while i <= last {
+        if __load8(p + i) == c0 and rt_memeq(p + i, q, n) { return i }
+        i += 1
+    }
+    return -1
+}
+fn rt_contains_text(a: num, b: num) -> bool { return rt_find(a, b) >= 0 }
+fn rt_upper(t: num) -> num {
+    let n = __load(t)
+    let r = rt_text_from(t + 16, n)
+    for i in 0..n {
+        let c = __load8(r + 16 + i)
+        if c >= 97 and c <= 122 { __store8(r + 16 + i, c - 32) }
+    }
+    return r
+}
+fn rt_lower(t: num) -> num {
+    let n = __load(t)
+    let r = rt_text_from(t + 16, n)
+    for i in 0..n {
+        let c = __load8(r + 16 + i)
+        if c >= 65 and c <= 90 { __store8(r + 16 + i, c + 32) }
+    }
+    return r
+}
+fn rt_trim(t: num) -> num {
+    let a = 0
+    let b = __load(t)
+    while a < b and rt_ws(__load8(t + 16 + a)) { a += 1 }
+    while b > a and rt_ws(__load8(t + 15 + b)) { b -= 1 }
+    if a == 0 and b == __load(t) { return t }
+    return rt_text_from(t + 16 + a, b - a)
+}
+fn rt_html(t: num) -> num {
+    let n = __load(t)
+    let i = 0
+    let found = false
+    while i < n and not found {
+        let c = __load8(t + 16 + i)
+        if c == 38 or c == 60 or c == 62 or c == 34 or c == 39 { found = true }
+        i += 1
+    }
+    if not found { return t }
+    let sb = rt_sb_new()
+    for j in 0..n {
+        let c = __load8(t + 16 + j)
+        if c == 38 { rt_sb_text(sb, "&amp;") }
+        else if c == 60 { rt_sb_text(sb, "&lt;") }
+        else if c == 62 { rt_sb_text(sb, "&gt;") }
+        else if c == 34 { rt_sb_text(sb, "&quot;") }
+        else if c == 39 { rt_sb_text(sb, "&#039;") }
+        else { rt_sb_byte(sb, c) }
+    }
+    return rt_sb_done(sb)
+}
+fn rt_slice(t: num, a: num, b: num) -> num {
+    let n = __load(t)
+    if a < 0 { a = 0 }
+    if b > n { b = n }
+    if a >= b { return rt_text_new_in(rt_region, 0) }
+    if a == 0 and b == n { return t }
+    return rt_text_from(t + 16 + a, b - a)
+}
+fn rt_replace(t: num, a: num, b: num) -> num {
+    let na = __load(a)
+    if na == 0 or rt_find(t, a) < 0 { return t }
+    let n = __load(t)
+    let sb = rt_sb_new()
+    let i = 0
+    while i < n {
+        if i + na <= n and rt_memeq(t + 16 + i, a + 16, na) {
+            rt_sb_text(sb, b)
+            i += na
+        } else {
+            rt_sb_byte(sb, __load8(t + 16 + i))
+            i += 1
+        }
+    }
+    return rt_sb_done(sb)
+}
+fn rt_repeat(t: num, n: num) -> num {
+    let sb = rt_sb_new()
+    for i in 0..n { rt_sb_text(sb, t) }
+    return rt_sb_done(sb)
+}
+fn rt_split(t: num, sep: num) -> num {
+    let l = rt_list_new(rt_dltext, 4)
+    let n = __load(t)
+    let ns = __load(sep)
+    if ns == 0 {
+        let i = 0
+        while i < n {
+            while i < n and rt_ws(__load8(t + 16 + i)) { i += 1 }
+            let s = i
+            while i < n and not rt_ws(__load8(t + 16 + i)) { i += 1 }
+            if i > s { rt_list_push(l, rt_text_from(t + 16 + s, i - s)) }
+        }
+        return l
+    }
+    let s = 0
+    let i = 0
+    while i + ns <= n {
+        if rt_memeq(t + 16 + i, sep + 16, ns) {
+            rt_list_push(l, rt_text_from(t + 16 + s, i - s))
+            i += ns
+            s = i
+        } else {
+            i += 1
+        }
+    }
+    rt_list_push(l, rt_text_from(t + 16 + s, n - s))
+    return l
+}
+// Join used to build through the string builder: one sb call per part
+// plus three buffer regrowths for a typical 50-part join. It now sizes
+// the result once and copies each part straight into it, with the copy
+// loop open-coded (rt_memcpy would cost a call per part).
+fn rt_join(l: num, sep: num) -> num {
+    let n = __load(l + 32)
+    let items = __load(l + 48)
+    let sl = __load(sep)
+    let total = 0
+    for i in 0..n { total += __load(__load(items + 8 * i)) }
+    if n > 1 { total += sl * (n - 1) }
+    let t = rt_text_new_in(rt_region, total)
+    let d = t + 16
+    let o = 0
+    for i in 0..n {
+        if i > 0 {
+            let sp = sep + 16
+            let j = 0
+            while j + 8 <= sl { __store(d + o + j, __load(sp + j)); j += 8 }
+            while j < sl { __store8(d + o + j, __load8(sp + j)); j += 1 }
+            o += sl
+        }
+        let it = __load(items + 8 * i)
+        let il = __load(it)
+        let ip = it + 16
+        let j = 0
+        while j + 8 <= il { __store(d + o + j, __load(ip + j)); j += 8 }
+        while j < il { __store8(d + o + j, __load8(ip + j)); j += 1 }
+        o += il
+    }
+    return t
+}
+fn rt_to_num(t: num) -> num {
+    let n = __load(t)
+    let i = 0
+    let neg = false
+    let v = 0
+    while i < n and rt_ws(__load8(t + 16 + i)) { i += 1 }
+    if i < n {
+        let c = __load8(t + 16 + i)
+        if c == 45 or c == 43 {
+            neg = c == 45
+            i += 1
+        }
+    }
+    while i < n and __load8(t + 16 + i) >= 48 and __load8(t + 16 + i) <= 57 {
+        v = v * 10 + __load8(t + 16 + i) - 48
+        i += 1
+    }
+    if neg { return 0 - v }
+    return v
+}
+fn rt_text_at(t: num, i: num, line: num) -> num {
+    let n = __load(t)
+    if i < 0 or i >= n { rt_fail(line, "text index {i} out of range (len {n})") }
+    return rt_text_from(t + 16 + i, 1)
+}
+fn rt_text_set(v: num, t: num, i: num, line: num) { rt_fail(line, "text can't be changed in place") }
+fn rt_code(t: num, i: num, line: num) -> num {
+    let n = __load(t)
+    if i < 0 or i >= n { rt_fail(line, "code(): index {i} out of range (len {n})") }
+    return __load8(t + 16 + i)
+}
+fn rt_chr(c: num) -> num {
+    let t = rt_text_new_in(rt_region, 1)
+    __store8(t + 16, band(c, 255))
+    return t
+}
+
+// ---------- numbers ----------
+fn rt_div(a: num, b: num, line: num) -> num {
+    if b == 0 { rt_fail(line, "division by zero") }
+    if b == -1 { return 0 - a }
+    return __div(a, b)
+}
+fn rt_mod(a: num, b: num, line: num) -> num {
+    if b == 0 { rt_fail(line, "modulo by zero") }
+    if b == -1 { return 0 }
+    return __mod(a, b)
+}
+fn rt_abs(a: num) -> num {
+    if a < 0 { return 0 - a }
+    return a
+}
+fn rt_min(a: num, b: num) -> num {
+    if a < b { return a }
+    return b
+}
+fn rt_max(a: num, b: num) -> num {
+    if a > b { return a }
+    return b
+}
+fn rt_clock() -> num {
+    __syscall(228, 1, rt_ts, 0, 0, 0, 0)
+    return __load(rt_ts) * 1000000 + __div(__load(rt_ts + 8), 1000)
+}
+fn rt_assert_fail(msg: text, line: num) { rt_fail(line, "assertion failed: {msg}") }
+
+// ---------- values crossing regions ----------
+fn rt_store(r: num, v: num, d: num) -> num {
+    if r == 0 and rt_region != 0 { return rt_promote(v, d) }
+    return v
+}
+fn rt_promote(v: num, d: num) -> num {
+    if rt_region == 0 { return v }
+    rt_epoch += 1
+    return rt_pro(v, d)
+}
+fn rt_pro(v: num, d: num) -> num {
+    let k = __load(d)
+    if k < 3 { return v }
+    if k == 3 {
+        if band(__load(v + 8), 1) == 0 { return v }
+        let n = __load(v)
+        let c = rt_alloc_in(0, 17 + n)
+        rt_memcpy(c, v, 17 + n)
+        __store(c + 8, band(__load(v + 8), -2))
+        return c
+    }
+    if band(__load(v), 1) == 0 { return v }
+    if __load(v + 16) == rt_epoch { return __load(v + 24) }
+    if k == 4 {
+        let n = __load(v + 32)
+        let cap = n
+        if cap < 4 { cap = 4 }
+        let c = rt_alloc_in(0, 56)
+        __store(c, 0)
+        __store(c + 8, d)
+        __store(c + 16, 0)
+        __store(c + 24, 0)
+        __store(c + 32, n)
+        __store(c + 40, cap)
+        let items = rt_alloc_in(0, 8 * cap)
+        __store(c + 48, items)
+        __store(v + 16, rt_epoch)
+        __store(v + 24, c)
+        let el = __load(d + 8)
+        let old = __load(v + 48)
+        for i in 0..n { __store(items + 8 * i, rt_pro(__load(old + 8 * i), el)) }
+        return c
+    }
+    if k == 5 {
+        let c = rt_map_new_in(0, d)
+        __store(v + 16, rt_epoch)
+        __store(v + 24, c)
+        let el = __load(d + 8)
+        let n = __load(v + 40)
+        let ents = __load(v + 56)
+        for i in 0..n {
+            let key = __load(ents + 16 * i)
+            if key != 0 { rt_map_put(c, rt_pro(key, rt_dtext), rt_pro(__load(ents + 16 * i + 8), el)) }
+        }
+        return c
+    }
+    let nf = __load(d + 16)
+    let c = rt_alloc_in(0, 32 + 8 * nf)
+    __store(c, 0)
+    __store(c + 8, d)
+    __store(c + 16, 0)
+    __store(c + 24, 0)
+    __store(v + 16, rt_epoch)
+    __store(v + 24, c)
+    for i in 0..nf { __store(c + 32 + 8 * i, rt_pro(__load(v + 32 + 8 * i), __load(d + 32 + 8 * i))) }
+    return c
+}
+
+// ---------- lists ----------
+fn rt_list_new(d: num, cap: num) -> num {
+    if cap < 4 { cap = 4 }
+    let l = rt_alloc(56)
+    __store(l, rt_region)
+    __store(l + 8, d)
+    __store(l + 16, 0)
+    __store(l + 24, 0)
+    __store(l + 32, 0)
+    __store(l + 40, cap)
+    __store(l + 48, rt_alloc(8 * cap))
+    return l
+}
+fn rt_list_push(l: num, v: num) {
+    let r = band(__load(l), 1)
+    v = rt_store(r, v, __load(__load(l + 8) + 8))
+    let n = __load(l + 32)
+    if n == __load(l + 40) {
+        let nc = n * 2
+        let ni = rt_alloc_in(r, 8 * nc)
+        rt_memcpy(ni, __load(l + 48), 8 * n)
+        __store(l + 48, ni)
+        __store(l + 40, nc)
+    }
+    __store(__load(l + 48) + 8 * n, v)
+    __store(l + 32, n + 1)
+}
+fn rt_list_get(l: num, i: num, line: num) -> num {
+    let n = __load(l + 32)
+    if i < 0 or i >= n { rt_fail(line, "list index {i} out of range (len {n})") }
+    return __load(__load(l + 48) + 8 * i)
+}
+fn rt_list_set(v: num, l: num, i: num, line: num) {
+    let n = __load(l + 32)
+    if i < 0 or i >= n { rt_fail(line, "list index {i} out of range (len {n})") }
+    __store(__load(l + 48) + 8 * i, rt_store(band(__load(l), 1), v, __load(__load(l + 8) + 8)))
+}
+fn rt_list_pop(l: num, line: num) -> num {
+    let n = __load(l + 32)
+    if n == 0 { rt_fail(line, "pop from an empty list") }
+    __store(l + 32, n - 1)
+    return __load(__load(l + 48) + 8 * (n - 1))
+}
+fn rt_list_contains(l: num, v: num) -> bool {
+    let n = __load(l + 32)
+    let items = __load(l + 48)
+    let txt = __load(__load(__load(l + 8) + 8)) == 3
+    for i in 0..n {
+        let x = __load(items + 8 * i)
+        if txt {
+            if rt_text_eq(x, v) { return true }
+        } else if x == v {
+            return true
+        }
+    }
+    return false
+}
+
+// ---------- maps ----------
+fn rt_map_new_in(r: num, d: num) -> num {
+    let m = rt_alloc_in(r, 80)
+    __store(m, r)
+    __store(m + 8, d)
+    for i in 2..10 { __store(m + 8 * i, 0) }
+    return m
+}
+fn rt_map_new(d: num) -> num { return rt_map_new_in(rt_region, d) }
+fn rt_map_find(m: num, k: num, h: num) -> num {
+    let icap = __load(m + 72)
+    if icap == 0 { return -1 }
+    let mask = icap - 1
+    let idx = __load(m + 64)
+    let ents = __load(m + 56)
+    let kl = __load(k)
+    let i = band(h, mask)
+    while true {
+        let e = __load(idx + 8 * i)
+        if e < 0 { return -1 }
+        let ek = __load(ents + 16 * e)
+        if ek != 0 {
+            if ek == k { return e }
+            if __load(ek) == kl and rt_hash(ek) == h and rt_memeq(ek + 16, k + 16, kl) { return e }
+        }
+        i = band(i + 1, mask)
+    }
+    return -1
+}
+fn rt_map_reserve(m: num) {
+    let n = __load(m + 40)
+    let cap = __load(m + 48)
+    if n < cap and (n + 1) * 4 <= __load(m + 72) * 3 { return }
+    let r = band(__load(m), 1)
+    let want = __load(m + 32) * 2 + 8
+    let ents = __load(m + 56)
+    let ne = rt_alloc_in(r, 16 * want)
+    let j = 0
+    for i in 0..n {
+        let key = __load(ents + 16 * i)
+        if key != 0 {
+            __store(ne + 16 * j, key)
+            __store(ne + 16 * j + 8, __load(ents + 16 * i + 8))
+            j += 1
+        }
+    }
+    __store(m + 40, j)
+    __store(m + 56, ne)
+    __store(m + 48, want)
+    let ic = 16
+    while ic < want * 2 { ic = ic * 2 }
+    let idx = rt_alloc_in(r, 8 * ic)
+    for i in 0..ic { __store(idx + 8 * i, -1) }
+    __store(m + 64, idx)
+    __store(m + 72, ic)
+    let mask = ic - 1
+    for i in 0..j {
+        let p = band(rt_hash(__load(ne + 16 * i)), mask)
+        while __load(idx + 8 * p) >= 0 { p = band(p + 1, mask) }
+        __store(idx + 8 * p, i)
+    }
+}
+// Insert a key the caller has just probed and found absent. The reserve
+// runs first because it may grow and rehash the index; the empty-slot
+// search happens after, on the current index.
+fn rt_map_insert(m: num, k: num, v: num, h: num) {
+    rt_map_reserve(m)
+    let mask = __load(m + 72) - 1
+    let idx = __load(m + 64)
+    let p = band(h, mask)
+    while __load(idx + 8 * p) >= 0 { p = band(p + 1, mask) }
+    let n = __load(m + 40)
+    __store(idx + 8 * p, n)
+    let ents = __load(m + 56)
+    __store(ents + 16 * n, k)
+    __store(ents + 16 * n + 8, v)
+    __store(m + 40, n + 1)
+    __store(m + 32, __load(m + 32) + 1)
+}
+fn rt_map_put(m: num, k: num, v: num) {
+    let h = rt_hash(k)
+    let e = rt_map_find(m, k, h)
+    if e >= 0 {
+        __store(__load(m + 56) + 16 * e + 8, v)
+        return
+    }
+    rt_map_insert(m, k, v, h)
+}
+fn rt_map_set(m: num, k: num, v: num) {
+    let r = band(__load(m), 1)
+    let h = rt_hash(k)
+    let e = rt_map_find(m, k, h)
+    v = rt_store(r, v, __load(__load(m + 8) + 8))
+    if e >= 0 {
+        __store(__load(m + 56) + 16 * e + 8, v)
+        return
+    }
+    k = rt_store(r, k, rt_dtext)
+    rt_map_insert(m, k, v, h)
+}
+// Fused m[k] += d for num values: the compiler emits this instead of a
+// separate rt_map_get + rt_map_set, so the update costs one probe, and
+// a missing key fails exactly as rt_map_get fails.
+fn rt_map_add_v(d: num, m: num, k: text, line: num) {
+    let e = rt_map_find(m, k, rt_hash(k))
+    if e < 0 { rt_fail(line, "map has no key \"{k}\"") }
+    let nv = __load(__load(m + 56) + 16 * e + 8) + d
+    nv = rt_store(band(__load(m), 1), nv, __load(__load(m + 8) + 8))
+    __store(__load(m + 56) + 16 * e + 8, nv)
+}
+fn rt_map_set_v(v: num, m: num, k: num, line: num) { rt_map_set(m, k, v) }
+fn rt_map_get(m: num, k: text, line: num) -> num {
+    let e = rt_map_find(m, k, rt_hash(k))
+    if e < 0 { rt_fail(line, "map has no key \"{k}\"") }
+    return __load(__load(m + 56) + 16 * e + 8)
+}
+fn rt_map_has(m: num, k: num) -> bool { return rt_map_find(m, k, rt_hash(k)) >= 0 }
+fn rt_map_remove(m: num, k: num) {
+    let e = rt_map_find(m, k, rt_hash(k))
+    if e >= 0 {
+        __store(__load(m + 56) + 16 * e, 0)
+        __store(m + 32, __load(m + 32) - 1)
+    }
+}
+fn rt_map_keys(m: num) -> num {
+    let l = rt_list_new(rt_dltext, __load(m + 32))
+    let n = __load(m + 40)
+    let ents = __load(m + 56)
+    let items = __load(l + 48)
+    let j = 0
+    for i in 0..n {
+        let key = __load(ents + 16 * i)
+        if key != 0 {
+            __store(items + 8 * j, key)
+            j += 1
+        }
+    }
+    __store(l + 32, j)
+    return l
+}
+
+// ---------- records ----------
+fn rt_rec_new(d: num) -> num {
+    let nf = __load(d + 16)
+    let r = rt_alloc(32 + 8 * nf)
+    __store(r, rt_region)
+    __store(r + 8, d)
+    __store(r + 16, 0)
+    __store(r + 24, 0)
+    for i in 0..nf { __store(r + 32 + 8 * i, 0) }
+    return r
+}
+fn rt_rec_set(r: num, v: num, i: num) {
+    __store(r + 32 + 8 * i, rt_store(band(__load(r), 1), v, __load(__load(r + 8) + 32 + 8 * i)))
+}
+fn rt_field_store(v: num, r: num, i: num) { rt_rec_set(r, v, i) }
+
+// ---------- files and arguments ----------
+fn rt_args() -> num {
+    let sp = __sp0()
+    let argc = __load(sp)
+    let l = rt_list_new(rt_dltext, argc)
+    for i in 1..argc { rt_list_push(l, rt_cstr(__load(sp + 8 + 8 * i))) }
+    return l
+}
+fn rt_read_file(p: num, line: num) -> num {
+    let fd = __syscall(2, p + 16, 0, 0, 0, 0, 0)
+    if fd < 0 { rt_fail(line, rt_concat("can't read ", p)) }
+    let size = __syscall(8, fd, 0, 2, 0, 0, 0)
+    if size < 0 { size = 0 }
+    __syscall(8, fd, 0, 0, 0, 0, 0)
+    let t = rt_text_new_in(rt_region, size)
+    let got = 0
+    while got < size {
+        let r = __syscall(0, fd, t + 16 + got, size - got, 0, 0, 0)
+        if r <= 0 { size = got } else { got += r }
+    }
+    __store(t, got)
+    __store8(t + 16 + got, 0)
+    __syscall(3, fd, 0, 0, 0, 0, 0)
+    return t
+}
+fn rt_write_file(p: num, t: num, line: num) {
+    let fd = __syscall(2, p + 16, 577, 420, 0, 0, 0)
+    if fd < 0 { rt_fail(line, rt_concat("can't write ", p)) }
+    rt_write_all(fd, t + 16, __load(t))
+    __syscall(3, fd, 0, 0, 0, 0, 0)
+}
+fn rt_write_bin(p: num, l: num, exe: num, line: num) {
+    let fd = __syscall(2, p + 16, 577, 420, 0, 0, 0)
+    if fd < 0 { rt_fail(line, rt_concat("can't write ", p)) }
+    let n = __load(l + 32)
+    let items = __load(l + 48)
+    let buf = rt_alloc(n + 1)
+    for i in 0..n { __store8(buf + i, __load(items + 8 * i)) }
+    rt_write_all(fd, buf, n)
+    __syscall(3, fd, 0, 0, 0, 0, 0)
+    if exe != 0 { __syscall(90, p + 16, 493, 0, 0, 0, 0) }
+}
+
+// ---------- sockets (Unix domain, stream) ----------
+let rt_sun = 0
+let rt_rbuf = 0
+fn rt_sun_set(p: num) -> bool {
+    if rt_sun == 0 { rt_sun = rt_alloc_in(0, 112) }
+    for i in 0..14 { __store(rt_sun + 8 * i, 0) }
+    let n = __load(p)
+    if n > 107 { return false }
+    __store8(rt_sun, 1)
+    rt_memcpy(rt_sun + 2, p + 16, n)
+    return true
+}
+fn rt_sock_listen(p: num, line: num) -> num {
+    if not rt_sun_set(p) { rt_fail(line, rt_concat("socket path too long: ", p)) }
+    __syscall(87, p + 16, 0, 0, 0, 0, 0)
+    let fd = __syscall(41, 1, 524289, 0, 0, 0, 0)
+    if fd < 0 { rt_fail(line, rt_concat("can't listen on ", p)) }
+    if __syscall(49, fd, rt_sun, 110, 0, 0, 0) < 0 { rt_fail(line, rt_concat("can't listen on ", p)) }
+    if __syscall(50, fd, 64, 0, 0, 0, 0) < 0 { rt_fail(line, rt_concat("can't listen on ", p)) }
+    return fd
+}
+fn rt_sock_connect(p: num) -> num {
+    if not rt_sun_set(p) { return -1 }
+    let fd = __syscall(41, 1, 524289, 0, 0, 0, 0)
+    if fd < 0 { return -1 }
+    if __syscall(42, fd, rt_sun, 110, 0, 0, 0) < 0 {
+        __syscall(3, fd, 0, 0, 0, 0, 0)
+        return -1
+    }
+    return fd
+}
+fn rt_sock_accept(fd: num) -> num {
+    while true {
+        let c = __syscall(288, fd, 0, 0, 524288, 0, 0)
+        if c != -4 { return c }
+    }
+    return -1
+}
+fn rt_sock_read(fd: num, max: num) -> num {
+    if rt_rbuf == 0 { rt_rbuf = rt_alloc_in(0, 65536) }
+    if max > 65536 { max = 65536 }
+    if max < 1 { max = 1 }
+    let r = -4
+    while r == -4 { r = __syscall(0, fd, rt_rbuf, max, 0, 0, 0) }
+    if r < 0 { r = 0 }
+    let t = rt_text_new_in(rt_region, r)
+    rt_memcpy(t + 16, rt_rbuf, r)
+    __store8(t + 16 + r, 0)
+    return t
+}
+fn rt_sock_write(fd: num, t: num) -> bool {
+    let p = t + 16
+    let n = __load(t)
+    while n > 0 {
+        let w = __syscall(44, fd, p, n, 16384, 0, 0)
+        if w == -4 { w = 0 } else {
+            if w < 0 { return false }
+        }
+        p += w
+        n -= w
+    }
+    return true
+}
+fn rt_sock_close(fd: num) { __syscall(3, fd, 0, 0, 0, 0, 0) }
+
+// ---------- chat ----------
+fn rt_new_user(name: num, rank: num) -> num {
+    let u = rt_rec_new(rt_duser)
+    rt_rec_set(u, name, 0)
+    __store(u + 40, rank)
+    __store(u + 48, rt_uid)
+    rt_uid += 1
+    return u
+}
+fn rt_new_room(name: num) -> num {
+    let r = rt_rec_new(rt_droom)
+    rt_rec_set(r, name, 0)
+    __store(r + 40, rt_rid)
+    rt_rid += 1
+    return r
+}
+fn rt_room_ok(h: num, room: num) -> bool {
+    let r = __load(h + 8)
+    return r == 0 or rt_text_eq(r, __load(room + 32))
+}
+fn rt_mention(t: num) -> num {
+    let n = __load(t)
+    let i = 0
+    while i < n {
+        while i < n and rt_ws(__load8(t + 16 + i)) { i += 1 }
+        let s = i
+        while i < n and not rt_ws(__load8(t + 16 + i)) { i += 1 }
+        if i > s + 1 and __load8(t + 16 + s) == 64 { return rt_text_from(t + 17 + s, i - s - 1) }
+    }
+    return ""
+}
+fn rt_deliver(user: num, room: num, t: num) {
+    rt_enter_h()
+    let m = rt_rec_new(rt_dmsg)
+    __store(m + 32, t)
+    __store(m + 40, user)
+    __store(m + 48, room)
+    __store(m + 56, rt_mention(t))
+    let saved = rt_msg
+    rt_msg = m
+    let hs = __handlers()
+    let nh = __nhandlers()
+    for i in 0..nh {
+        let h = hs + 32 * i
+        if __load(h) == 0 and rt_room_ok(h, room) { __call2(__load(h + 24), m, 0) }
+    }
+    let n = __load(t)
+    if n > 1 and __load8(t + 16) == 33 {
+        let e = 1
+        while e < n and not rt_ws(__load8(t + 16 + e)) { e += 1 }
+        let args = 0
+        for i in 0..nh {
+            let h = hs + 32 * i
+            if __load(h) == 3 and rt_room_ok(h, room) {
+                let c = __load(h + 16)
+                if __load(c) == e - 1 and rt_memeq(c + 16, t + 17, e - 1) {
+                    if args == 0 { args = rt_split(rt_text_from(t + 16 + e, n - e), "") }
+                    __call2(__load(h + 24), m, args)
+                }
+            }
+        }
+    }
+    rt_msg = saved
+    rt_leave_h()
+}
+fn rt_presence(kind: num, user: num, room: num) {
+    rt_enter_h()
+    let hs = __handlers()
+    for i in 0..__nhandlers() {
+        let h = hs + 32 * i
+        if __load(h) == kind and rt_room_ok(h, room) { __call2(__load(h + 24), user, room) }
+    }
+    rt_leave_h()
+}
+fn rt_enter(user: num, room: num) { rt_presence(1, user, room) }
+fn rt_exit(user: num, room: num) { rt_presence(2, user, room) }
+
+fn rt_send(room: num, t: num) {
+    rt_out_byte(91)
+    rt_out_text(room)
+    rt_out_text("] bot: ")
+    rt_out_text(t)
+    rt_out_byte(10)
+}
+fn rt_reply(t: num, line: num) {
+    if rt_msg == 0 { rt_fail(line, "reply() used outside a message or command handler") }
+    rt_send(__load(__load(rt_msg + 48) + 32), t)
+}
+fn rt_mute(name: num, secs: num) {
+    rt_out_text("* mute ")
+    rt_out_text(name)
+    rt_out_text(" for ")
+    __store(rt_psb + 8, 0)
+    rt_sb_num(rt_psb, secs)
+    rt_out_bytes(__load(rt_psb) + 16, __load(rt_psb + 8))
+    rt_out_text("s\n")
+}
+fn rt_kick(name: num) {
+    rt_out_text("* kick ")
+    rt_out_text(name)
+    rt_out_byte(10)
+}

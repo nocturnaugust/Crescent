@@ -1,0 +1,23 @@
+// constant folding and immediate operands
+fn main() {
+    let a = -1
+    let b = 2 * 8 + 3 - 4
+    let c = shl(1, 7) + shr(256, 4) + band(255, 15) + bor(8, 1) + bxor(5, 3)
+    print("{a} {b} {c}")
+    let x = 40
+    x += 2
+    x -= 7
+    x += -5
+    x += 1
+    let y = 3000000000
+    y += 2147483647
+    y -= -2147483647
+    print("{x} {y}")
+    print("{band(x, 7)} {bor(x, 64)} {bxor(x, -1)} {shl(x, 2)} {shr(-1, 60)} {shl(x, 70)}")
+    print("{x + 100} {x - 100} {x * -3} {x == 31} {x != 0} {x < 0} {x >= 31} {0 == 0} {not (1 < 2)}")
+    let z = 0
+    if z == 0 { print("zero") }
+    if x > 30 and x < 32 { print("31") }
+    let big = 9000000000 + 1
+    print(big * 2)
+}

@@ -1,0 +1,1 @@
+errors/missing_return.cres:1: error: function 'f' can reach its end without returning a num

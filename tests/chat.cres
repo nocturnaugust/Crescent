@@ -1,0 +1,57 @@
+// chat-native handlers, arenas and copy-on-escape
+type Seen { who: text, said: text }
+
+let history: list[Seen] = []
+let muted: map[num] = {}
+let joins = 0
+
+on message(msg) in "lobby" {
+    if msg.text starts with "!mute" and msg.user.rank >= 80 {
+        mute(msg.mention, 10m)
+        muted[msg.mention] = 600
+        reply("Muted {msg.mention} for 10 minutes.")
+    }
+    // the record is built in the handler arena and copied out on escape
+    push(history, Seen { who: msg.user.name, said: upper(msg.text) })
+}
+
+on message(msg) {
+    if msg.text contains "hello" {
+        send(msg.room.name, "hi {msg.user.name}!")
+    }
+}
+
+on command "roll" (msg, args) {
+    let n = 6
+    if len(args) > 0 { n = to_num(args[0]) }
+    reply("{msg.user.name} rolls a d{n}: {n / 2 + 1}")
+}
+
+on join(u, r) {
+    joins += 1
+    send(r.name, "welcome {u.name} (#{joins})")
+}
+
+on leave(u, r) in "lobby" {
+    send(r.name, "bye {u.name}")
+}
+
+fn main() {
+    let ada = new_user("ada", 100)
+    let ren = new_user("ren", 10)
+    let lobby = new_room("lobby")
+    let den = new_room("den")
+    enter(ada, lobby)
+    enter(ren, den)
+    deliver(ren, lobby, "!mute @ada")
+    deliver(ada, lobby, "!mute @ren please")
+    deliver(ren, den, "hello there")
+    deliver(ada, lobby, "!roll 20")
+    deliver(ada, den, "!roll")
+    exit(ren, den)
+    exit(ren, lobby)
+    print(len(history))
+    for h in history { print("{h.who}: {h.said}") }
+    print(muted)
+    print(ada)
+}

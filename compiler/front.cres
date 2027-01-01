@@ -1,0 +1,892 @@
+// Crescent compiler, written in Crescent: lexer and parser.
+
+// ---------- token kinds ----------
+let T_EOF = 0
+let T_NL = 1
+let T_IDENT = 2
+let T_NUM = 3
+let T_STR = 4
+let T_FN = 5
+let T_TYPE = 6
+let T_LET = 7
+let T_IF = 8
+let T_ELSE = 9
+let T_WHILE = 10
+let T_FOR = 11
+let T_IN = 12
+let T_RETURN = 13
+let T_BREAK = 14
+let T_CONTINUE = 15
+let T_ON = 16
+let T_TRUE = 17
+let T_FALSE = 18
+let T_AND = 19
+let T_OR = 20
+let T_NOT = 21
+let T_LP = 22
+let T_RP = 23
+let T_LB = 24
+let T_RB = 25
+let T_LC = 26
+let T_RC = 27
+let T_COMMA = 28
+let T_COLON = 29
+let T_DOT = 30
+let T_DOTDOT = 31
+let T_ARROW = 32
+let T_ASSIGN = 33
+let T_PLUSEQ = 34
+let T_MINUSEQ = 35
+let T_EQ = 36
+let T_NE = 37
+let T_LT = 38
+let T_LE = 39
+let T_GT = 40
+let T_GE = 41
+let T_PLUS = 42
+let T_MINUS = 43
+let T_STAR = 44
+let T_SLASH = 45
+let T_PERCENT = 46
+let T_SEMI = 47
+let T_STARTS = 48
+let T_ENDS = 49
+let T_CONTAINS = 50
+
+let tok_names = ["end of file", "newline", "identifier", "number", "text",
+    "fn", "type", "let", "if", "else", "while", "for", "in", "return", "break",
+    "continue", "on", "true", "false", "and", "or", "not",
+    "(", ")", "[", "]", "\{", "\}", ",", ":", ".", "..", "->",
+    "=", "+=", "-=", "==", "!=", "<", "<=", ">", ">=",
+    "+", "-", "*", "/", "%", ";", "starts with", "ends with", "contains"]
+
+let keywords = {"fn": 5, "type": 6, "let": 7, "if": 8, "else": 9, "while": 10, "for": 11,
+    "in": 12, "return": 13, "break": 14, "continue": 15, "on": 16, "true": 17,
+    "false": 18, "and": 19, "or": 20, "not": 21}
+
+// ---------- files and errors ----------
+let file_names: list[text] = []
+
+fn where(line: num) -> text {
+    let f = line / 1000000
+    return "{file_names[f]}:{line % 1000000}"
+}
+
+fn die(line: num, msg: text) {
+    eprint("{where(line)}: error: {msg}")
+    quit(1)
+}
+
+// ---------- token stream (parallel lists) ----------
+let tk: list[num] = []
+let tl: list[num] = []
+let ts: list[text] = []
+let tn: list[num] = []
+
+fn tok(k: num, line: num, s: text, n: num) {
+    push(tk, k)
+    push(tl, line)
+    push(ts, s)
+    push(tn, n)
+}
+
+fn is_alpha(c: num) -> bool {
+    return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95
+}
+fn is_digit(c: num) -> bool { return c >= 48 and c <= 57 }
+fn is_idch(c: num) -> bool { return is_alpha(c) or is_digit(c) }
+
+fn ends_expr(k: num) -> bool {
+    return k == T_IDENT or k == T_NUM or k == T_STR or k == T_TRUE or k == T_FALSE or k == T_RP or k == T_RB or k == T_RC or k == T_RETURN or k == T_BREAK or k == T_CONTINUE
+}
+
+fn last_ends(start: num) -> bool {
+    return len(tk) > start and ends_expr(tk[len(tk) - 1])
+}
+
+fn at_or_zero(src: text, i: num) -> num {
+    if i < len(src) { return code(src, i) }
+    return 0
+}
+
+// appends tokens for src; returns the index of the first one
+fn lex(src: text, line0: num) -> num {
+    let start = len(tk)
+    let n = len(src)
+    let i = 0
+    let line = line0
+    let depth = 0
+    while true {
+        if i >= n {
+            if last_ends(start) { tok(T_NL, line, "", 0) }
+            tok(T_EOF, line, "", 0)
+            return start
+        }
+        let c = code(src, i)
+        if c == 32 or c == 9 or c == 13 {
+            i += 1
+            continue
+        }
+        if c == 47 and at_or_zero(src, i + 1) == 47 {
+            while i < n and code(src, i) != 10 { i += 1 }
+            continue
+        }
+        if c == 10 {
+            if depth == 0 and last_ends(start) { tok(T_NL, line, "", 0) }
+            line += 1
+            i += 1
+            continue
+        }
+        if is_alpha(c) {
+            let s = i
+            while i < n and is_idch(code(src, i)) { i += 1 }
+            let w = slice(src, s, i)
+            if has(keywords, w) { tok(keywords[w], line, w, 0) } else { tok(T_IDENT, line, w, 0) }
+            continue
+        }
+        if is_digit(c) {
+            let v = 0
+            let s = i
+            while i < n and (is_digit(code(src, i)) or code(src, i) == 95) {
+                let d = code(src, i)
+                if d != 95 {
+                    if v > 922337203685477579 { die(line, "number too large") }
+                    v = v * 10 + d - 48
+                }
+                i += 1
+            }
+            let u = at_or_zero(src, i)
+            if (u == 115 or u == 109 or u == 104 or u == 100) and not is_idch(at_or_zero(src, i + 1)) {
+                if u == 109 { v = v * 60 }
+                if u == 104 { v = v * 3600 }
+                if u == 100 { v = v * 86400 }
+                i += 1
+            } else if is_idch(u) {
+                die(line, "bad number literal")
+            }
+            tok(T_NUM, line, slice(src, s, i), v)
+            continue
+        }
+        if c == 34 {
+            i += 1
+            let s = i
+            let startline = line
+            let braces = 0
+            while true {
+                if i >= n { die(startline, "unterminated text literal") }
+                let d = code(src, i)
+                if d == 92 and i + 1 < n {
+                    if code(src, i + 1) == 10 { line += 1 }
+                    i += 2
+                    continue
+                }
+                if d == 10 { line += 1 }
+                if braces == 0 and d == 34 { break }
+                if d == 123 {
+                    braces += 1
+                } else if d == 125 and braces > 0 {
+                    braces -= 1
+                } else if d == 34 and braces > 0 {
+                    i += 1
+                    while i < n and code(src, i) != 34 {
+                        if code(src, i) == 92 { i += 1 }
+                        if i < n and code(src, i) == 10 { line += 1 }
+                        i += 1
+                    }
+                    if i >= n { die(startline, "unterminated text literal") }
+                }
+                i += 1
+            }
+            tok(T_STR, startline, slice(src, s, i), 0)
+            i += 1
+            continue
+        }
+        i += 1
+        let nx = at_or_zero(src, i)
+        let k = -1
+        if c == 40 { k = T_LP; depth += 1 }
+        else if c == 41 { k = T_RP; if depth > 0 { depth -= 1 } }
+        else if c == 91 { k = T_LB; depth += 1 }
+        else if c == 93 { k = T_RB; if depth > 0 { depth -= 1 } }
+        else if c == 123 { k = T_LC }
+        else if c == 125 { k = T_RC }
+        else if c == 44 { k = T_COMMA }
+        else if c == 58 { k = T_COLON }
+        else if c == 59 { k = T_SEMI }
+        else if c == 46 { if nx == 46 { i += 1; k = T_DOTDOT } else { k = T_DOT } }
+        else if c == 45 {
+            if nx == 62 { i += 1; k = T_ARROW } else if nx == 61 { i += 1; k = T_MINUSEQ } else { k = T_MINUS }
+        }
+        else if c == 43 { if nx == 61 { i += 1; k = T_PLUSEQ } else { k = T_PLUS } }
+        else if c == 61 { if nx == 61 { i += 1; k = T_EQ } else { k = T_ASSIGN } }
+        else if c == 33 { if nx == 61 { i += 1; k = T_NE } else { die(line, "unexpected '!' (use 'not')") } }
+        else if c == 60 { if nx == 61 { i += 1; k = T_LE } else { k = T_LT } }
+        else if c == 62 { if nx == 61 { i += 1; k = T_GE } else { k = T_GT } }
+        else if c == 42 { k = T_STAR }
+        else if c == 47 { k = T_SLASH }
+        else if c == 37 { k = T_PERCENT }
+        else { die(line, "unexpected character '{chr(c)}'") }
+        tok(k, line, "", 0)
+    }
+}
+
+// ---------- AST ----------
+let N_NUM = 0
+let N_STR = 1
+let N_INTERP = 2
+let N_BOOL = 3
+let N_IDENT = 4
+let N_LIST = 5
+let N_MAP = 6
+let N_REC = 7
+let N_FIELD = 8
+let N_INDEX = 9
+let N_CALL = 10
+let N_UNARY = 11
+let N_BINARY = 12
+let N_LET = 13
+let N_ASSIGN = 14
+let N_IF = 15
+let N_WHILE = 16
+let N_FOR = 17
+let N_FORRANGE = 18
+let N_RETURN = 19
+let N_BREAK = 20
+let N_CONTINUE = 21
+let N_EXPR = 22
+let N_BLOCK = 23
+let N_TYPEREF = 24
+// made by the inliner: kids are the arguments then the body; fmap holds the
+// caller slots the arguments are stored in
+let N_INLINE = 25
+
+// type kinds
+let TY_VOID = 0
+let TY_NUM = 1
+let TY_BOOL = 2
+let TY_TEXT = 3
+let TY_LIST = 4
+let TY_MAP = 5
+let TY_REC = 6
+
+type Node {
+    k: num, line: num, op: num, n: num, s: text,
+    kids: list[Node],
+    ty: num, slot: num, slot2: num, slot3: num, glob: num, field: num, fni: num, bi: num,
+    names: list[text], fmap: list[num]
+}
+
+fn mk(k: num, line: num) -> Node {
+    let kids: list[Node] = []
+    let names: list[text] = []
+    let fm: list[num] = []
+    return Node { k: k, line: line, op: 0, n: 0, s: "", kids: kids, ty: -1, slot: -1, slot2: -1,
+        slot3: -1, glob: 0, field: -1, fni: -1, bi: -1, names: names, fmap: fm }
+}
+
+type Fn {
+    name: text, line: num, pnames: list[text], prefs: list[Node], ret: list[Node],
+    body: Node, pt: list[num], rt: num, nslots: num, raw: bool
+}
+type Hd { kind: num, line: num, room: text, cmd: text, p1: text, p2: text, body: Node, nslots: num }
+type Glob { name: text, line: num, ann: list[Node], init: Node, ty: num, raw: bool }
+type Rec { name: text, line: num, fnames: list[text], frefs: list[Node], ftypes: list[num], builtin: bool, ty: num }
+
+let fns: list[Fn] = []
+let hds: list[Hd] = []
+let globs: list[Glob] = []
+let recs: list[Rec] = []
+
+let H_MESSAGE = 0
+let H_JOIN = 1
+let H_LEAVE = 2
+let H_COMMAND = 3
+
+// ---------- parser ----------
+let pos = 0
+let norec = false
+let raw_file = false
+
+fn cur() -> num { return tk[pos] }
+fn cline() -> num { return tl[pos] }
+fn at(k: num) -> bool { return tk[pos] == k }
+fn adv() -> num {
+    let p = pos
+    if tk[pos] != T_EOF { pos += 1 }
+    return p
+}
+fn accept(k: num) -> bool {
+    if tk[pos] == k {
+        adv()
+        return true
+    }
+    return false
+}
+fn expect(k: num, what: text) -> num {
+    if tk[pos] != k { die(tl[pos], "expected {tok_names[k]} {what}, found {tok_names[tk[pos]]}") }
+    return adv()
+}
+fn skipnl() {
+    while tk[pos] == T_NL or tk[pos] == T_SEMI { adv() }
+}
+fn is_word(p: num, w: text) -> bool { return tk[p] == T_IDENT and ts[p] == w }
+fn ahead_word(w: text) -> bool {
+    if tk[pos] == T_EOF { return false }
+    return is_word(pos + 1, w)
+}
+
+fn typeref() -> Node {
+    let t = expect(T_IDENT, "(a type)")
+    let r = mk(N_TYPEREF, tl[t])
+    let w = ts[t]
+    if w == "num" { r.n = TY_NUM }
+    else if w == "bool" { r.n = TY_BOOL }
+    else if w == "text" { r.n = TY_TEXT }
+    else if w == "list" or w == "map" {
+        if w == "list" { r.n = TY_LIST } else { r.n = TY_MAP }
+        expect(T_LB, "after list/map")
+        push(r.kids, typeref())
+        expect(T_RB, "to close the element type")
+    } else {
+        r.n = TY_REC
+        r.s = w
+    }
+    return r
+}
+
+fn str_node(s: text, line: num) -> Node {
+    let n = mk(N_STR, line)
+    n.s = s
+    return n
+}
+
+fn sub_expr(src: text, line: num) -> Node {
+    let saved = pos
+    let savednr = norec
+    pos = lex(src, line)
+    norec = false
+    skipnl()
+    if at(T_EOF) { die(line, "empty \{\} in text (write \\\{ for a literal brace)") }
+    let e = expr()
+    skipnl()
+    if not at(T_EOF) { die(line, "unexpected {tok_names[cur()]} inside \{\} in text") }
+    pos = saved
+    norec = savednr
+    return e
+}
+
+fn text_lit(t: num) -> Node {
+    let raw = ts[t]
+    let line = tl[t]
+    let n = len(raw)
+    let parts: list[Node] = []
+    let buf = ""
+    let interp = false
+    let i = 0
+    let seg = 0
+    while i < n {
+        let c = code(raw, i)
+        if c == 92 and i + 1 < n {
+            buf += slice(raw, seg, i)
+            let e = code(raw, i + 1)
+            i += 2
+            seg = i
+            if e == 110 { buf += "\n" }
+            else if e == 116 { buf += "\t" }
+            else if e == 114 { buf += "\r" }
+            else if e == 48 { buf += chr(0) }
+            else if e == 92 or e == 34 or e == 123 or e == 125 { buf += chr(e) }
+            else if e == 10 { }
+            else { die(line, "unknown escape \\{chr(e)}") }
+            continue
+        }
+        if c == 123 {
+            buf += slice(raw, seg, i)
+            i += 1
+            let a = i
+            let depth = 0
+            while i < n and (depth > 0 or code(raw, i) != 125) {
+                let d = code(raw, i)
+                if d == 34 {
+                    i += 1
+                    while i < n and code(raw, i) != 34 {
+                        if code(raw, i) == 92 { i += 1 }
+                        i += 1
+                    }
+                } else if d == 123 { depth += 1 }
+                else if d == 125 { depth -= 1 }
+                i += 1
+            }
+            if i >= n { die(line, "unclosed \{ in text") }
+            if len(buf) > 0 {
+                push(parts, str_node(buf, line))
+                buf = ""
+            }
+            push(parts, sub_expr(slice(raw, a, i), line))
+            interp = true
+            i += 1
+            seg = i
+            continue
+        }
+        i += 1
+    }
+    buf += slice(raw, seg, n)
+    if not interp { return str_node(buf, line) }
+    if len(buf) > 0 { push(parts, str_node(buf, line)) }
+    let node = mk(N_INTERP, line)
+    node.kids = parts
+    return node
+}
+
+fn args_into(call: Node) {
+    if not at(T_RP) {
+        while true {
+            push(call.kids, expr())
+            if not accept(T_COMMA) { break }
+            if at(T_RP) { break }
+        }
+    }
+    expect(T_RP, "to close the call")
+}
+
+fn primary() -> Node {
+    let t = pos
+    let k = tk[t]
+    let line = tl[t]
+    if k == T_NUM {
+        adv()
+        let n = mk(N_NUM, line)
+        n.n = tn[t]
+        return n
+    }
+    if k == T_STR {
+        adv()
+        return text_lit(t)
+    }
+    if k == T_TRUE or k == T_FALSE {
+        adv()
+        let n = mk(N_BOOL, line)
+        if k == T_TRUE { n.n = 1 }
+        return n
+    }
+    if k == T_LP {
+        adv()
+        let saved = norec
+        norec = false
+        let e = expr()
+        norec = saved
+        expect(T_RP, "to close (")
+        return e
+    }
+    if k == T_LB {
+        adv()
+        let n = mk(N_LIST, line)
+        let saved = norec
+        norec = false
+        while not at(T_RB) {
+            push(n.kids, expr())
+            if not accept(T_COMMA) { break }
+        }
+        norec = saved
+        expect(T_RB, "to close the list")
+        return n
+    }
+    if k == T_LC {
+        adv()
+        let n = mk(N_MAP, line)
+        let saved = norec
+        norec = false
+        skipnl()
+        while not at(T_RC) {
+            push(n.kids, expr())
+            expect(T_COLON, "between map key and value")
+            push(n.kids, expr())
+            skipnl()
+            if not accept(T_COMMA) { break }
+            skipnl()
+        }
+        skipnl()
+        norec = saved
+        expect(T_RC, "to close the map")
+        return n
+    }
+    if k == T_IDENT {
+        adv()
+        let name = ts[t]
+        if at(T_LP) {
+            adv()
+            let n = mk(N_CALL, line)
+            n.s = name
+            let saved = norec
+            norec = false
+            args_into(n)
+            norec = saved
+            return n
+        }
+        let c0 = code(name, 0)
+        if at(T_LC) and not norec and c0 >= 65 and c0 <= 90 {
+            adv()
+            let n = mk(N_REC, line)
+            n.s = name
+            let saved = norec
+            norec = false
+            skipnl()
+            while not at(T_RC) {
+                let f = expect(T_IDENT, "(a field name)")
+                expect(T_COLON, "after the field name")
+                push(n.names, ts[f])
+                push(n.kids, expr())
+                skipnl()
+                if not accept(T_COMMA) { break }
+                skipnl()
+            }
+            skipnl()
+            norec = saved
+            expect(T_RC, "to close the record")
+            return n
+        }
+        let n = mk(N_IDENT, line)
+        n.s = name
+        return n
+    }
+    die(line, "expected an expression, found {tok_names[k]}")
+    return mk(N_NUM, line)
+}
+
+fn postfix() -> Node {
+    let e = primary()
+    while true {
+        if at(T_DOT) {
+            adv()
+            let f = expect(T_IDENT, "after '.'")
+            let n = mk(N_FIELD, tl[f])
+            push(n.kids, e)
+            n.s = ts[f]
+            e = n
+        } else if at(T_LB) {
+            let line = cline()
+            adv()
+            let saved = norec
+            norec = false
+            let n = mk(N_INDEX, line)
+            push(n.kids, e)
+            push(n.kids, expr())
+            norec = saved
+            expect(T_RB, "to close the index")
+            e = n
+        } else if at(T_LP) {
+            die(cline(), "only named functions can be called")
+        } else {
+            return e
+        }
+    }
+}
+
+fn unary() -> Node {
+    if at(T_MINUS) {
+        let line = cline()
+        adv()
+        let n = mk(N_UNARY, line)
+        n.op = T_MINUS
+        push(n.kids, unary())
+        return n
+    }
+    return postfix()
+}
+
+fn bin(op: num, line: num, a: Node, b: Node) -> Node {
+    let n = mk(N_BINARY, line)
+    n.op = op
+    push(n.kids, a)
+    push(n.kids, b)
+    return n
+}
+
+fn mul() -> Node {
+    let e = unary()
+    while at(T_STAR) or at(T_SLASH) or at(T_PERCENT) {
+        let t = adv()
+        e = bin(tk[t], tl[t], e, unary())
+    }
+    return e
+}
+fn add() -> Node {
+    let e = mul()
+    while at(T_PLUS) or at(T_MINUS) {
+        let t = adv()
+        e = bin(tk[t], tl[t], e, mul())
+    }
+    return e
+}
+fn cmp() -> Node {
+    let e = add()
+    let k = cur()
+    let line = cline()
+    let op = -1
+    if k == T_EQ or k == T_NE or k == T_LT or k == T_LE or k == T_GT or k == T_GE {
+        op = k
+        adv()
+    } else if is_word(pos, "starts") and ahead_word("with") {
+        op = T_STARTS
+        adv()
+        adv()
+    } else if is_word(pos, "ends") and ahead_word("with") {
+        op = T_ENDS
+        adv()
+        adv()
+    } else if is_word(pos, "contains") {
+        op = T_CONTAINS
+        adv()
+    }
+    if op < 0 { return e }
+    return bin(op, line, e, add())
+}
+fn notx() -> Node {
+    if at(T_NOT) {
+        let line = cline()
+        adv()
+        let n = mk(N_UNARY, line)
+        n.op = T_NOT
+        push(n.kids, notx())
+        return n
+    }
+    return cmp()
+}
+fn andx() -> Node {
+    let e = notx()
+    while at(T_AND) {
+        let t = adv()
+        e = bin(T_AND, tl[t], e, notx())
+    }
+    return e
+}
+fn expr() -> Node {
+    let e = andx()
+    while at(T_OR) {
+        let t = adv()
+        e = bin(T_OR, tl[t], e, andx())
+    }
+    return e
+}
+fn cond() -> Node {
+    let saved = norec
+    norec = true
+    let e = expr()
+    norec = saved
+    return e
+}
+
+fn term() {
+    if accept(T_NL) or accept(T_SEMI) { return }
+    if at(T_RC) or at(T_EOF) { return }
+    die(cline(), "expected end of statement, found {tok_names[cur()]}")
+}
+
+fn let_stmt() -> Node {
+    let t = expect(T_LET, "")
+    let n = mk(N_LET, tl[t])
+    n.s = ts[expect(T_IDENT, "after let")]
+    if accept(T_COLON) { push(n.names, "ann"); push(n.kids, typeref()) }
+    expect(T_ASSIGN, "in let (every variable starts with a value)")
+    let v = expr()
+    // kids: [init] or [typeref, init]; the init is always last
+    push(n.kids, v)
+    return n
+}
+
+fn stmt() -> Node {
+    let k = cur()
+    let line = cline()
+    if k == T_LET {
+        let n = let_stmt()
+        term()
+        return n
+    }
+    if k == T_IF {
+        adv()
+        let n = mk(N_IF, line)
+        push(n.kids, cond())
+        push(n.kids, block())
+        let save = pos
+        skipnl()
+        if accept(T_ELSE) {
+            if at(T_IF) {
+                let blk = mk(N_BLOCK, cline())
+                push(blk.kids, stmt())
+                push(n.kids, blk)
+            } else {
+                push(n.kids, block())
+            }
+        } else {
+            pos = save
+        }
+        return n
+    }
+    if k == T_WHILE {
+        adv()
+        let n = mk(N_WHILE, line)
+        push(n.kids, cond())
+        push(n.kids, block())
+        return n
+    }
+    if k == T_FOR {
+        adv()
+        let v = expect(T_IDENT, "after for")
+        expect(T_IN, "in for")
+        let e = cond()
+        let n = mk(N_FOR, line)
+        push(n.kids, e)
+        if accept(T_DOTDOT) {
+            n.k = N_FORRANGE
+            push(n.kids, cond())
+        }
+        n.s = ts[v]
+        push(n.kids, block())
+        return n
+    }
+    if k == T_RETURN {
+        adv()
+        let n = mk(N_RETURN, line)
+        if not at(T_NL) and not at(T_SEMI) and not at(T_RC) { push(n.kids, expr()) }
+        term()
+        return n
+    }
+    if k == T_BREAK or k == T_CONTINUE {
+        adv()
+        let n = mk(N_BREAK, line)
+        if k == T_CONTINUE { n.k = N_CONTINUE }
+        term()
+        return n
+    }
+    let e = expr()
+    if at(T_ASSIGN) or at(T_PLUSEQ) or at(T_MINUSEQ) {
+        let o = adv()
+        if e.k != N_IDENT and e.k != N_FIELD and e.k != N_INDEX {
+            die(tl[o], "can only assign to a variable, a field or an index")
+        }
+        let n = mk(N_ASSIGN, tl[o])
+        n.op = tk[o]
+        push(n.kids, e)
+        push(n.kids, expr())
+        term()
+        return n
+    }
+    let n = mk(N_EXPR, e.line)
+    push(n.kids, e)
+    term()
+    return n
+}
+
+fn block() -> Node {
+    let t = expect(T_LC, "to open a block")
+    let n = mk(N_BLOCK, tl[t])
+    skipnl()
+    while not at(T_RC) {
+        if at(T_EOF) { die(tl[t], "block opened here is never closed") }
+        push(n.kids, stmt())
+        skipnl()
+    }
+    adv()
+    return n
+}
+
+fn fn_decl() {
+    let t = expect(T_FN, "")
+    let name = ts[expect(T_IDENT, "after fn")]
+    expect(T_LP, "after the function name")
+    let pnames: list[text] = []
+    let prefs: list[Node] = []
+    while not at(T_RP) {
+        push(pnames, ts[expect(T_IDENT, "(a parameter)")])
+        expect(T_COLON, "after the parameter name (parameters need a type)")
+        push(prefs, typeref())
+        if not accept(T_COMMA) { break }
+    }
+    expect(T_RP, "to close the parameters")
+    let ret: list[Node] = []
+    if accept(T_ARROW) { push(ret, typeref()) }
+    let body = block()
+    let pt: list[num] = []
+    push(fns, Fn { name: name, line: tl[t], pnames: pnames, prefs: prefs, ret: ret, body: body,
+        pt: pt, rt: 0, nslots: 0, raw: raw_file })
+}
+
+fn type_decl() {
+    let t = expect(T_TYPE, "")
+    let nm = expect(T_IDENT, "after type")
+    let c0 = code(ts[nm], 0)
+    if c0 < 65 or c0 > 90 { die(tl[nm], "type names start with a capital letter") }
+    expect(T_LC, "to open the type")
+    let fnames: list[text] = []
+    let frefs: list[Node] = []
+    skipnl()
+    while not at(T_RC) {
+        push(fnames, ts[expect(T_IDENT, "(a field name)")])
+        expect(T_COLON, "after the field name")
+        push(frefs, typeref())
+        accept(T_COMMA)
+        skipnl()
+    }
+    adv()
+    let ft: list[num] = []
+    push(recs, Rec { name: ts[nm], line: tl[t], fnames: fnames, frefs: frefs, ftypes: ft, builtin: false, ty: -1 })
+}
+
+fn handler_decl() {
+    let t = expect(T_ON, "")
+    let k = expect(T_IDENT, "after on (message, join, leave or command)")
+    let w = ts[k]
+    let kind = 0
+    let maxp = 2
+    let cmd = ""
+    if w == "message" { kind = H_MESSAGE; maxp = 1 }
+    else if w == "join" { kind = H_JOIN }
+    else if w == "leave" { kind = H_LEAVE }
+    else if w == "command" {
+        kind = H_COMMAND
+        let c = expect(T_STR, "(the command name, like \"mute\")")
+        cmd = ts[c]
+        if len(cmd) == 0 or cmd contains " " or cmd contains "\{" or cmd contains "\}" or cmd contains "\\" {
+            die(tl[c], "bad command name")
+        }
+    } else {
+        die(tl[k], "unknown event; use message, join, leave or command")
+    }
+    expect(T_LP, "for the handler parameters")
+    let p1 = ts[expect(T_IDENT, "(a parameter name)")]
+    let p2 = ""
+    if accept(T_COMMA) {
+        if maxp < 2 { die(tl[k], "on message takes one parameter") }
+        p2 = ts[expect(T_IDENT, "(a parameter name)")]
+    }
+    expect(T_RP, "to close the handler parameters")
+    let room = ""
+    if accept(T_IN) { room = ts[expect(T_STR, "(a room name) after in")] }
+    let body = block()
+    push(hds, Hd { kind: kind, line: tl[t], room: room, cmd: cmd, p1: p1, p2: p2, body: body, nslots: 0 })
+}
+
+// raw: functions may use the runtime's intrinsics (the runtime itself, and
+// user files that start with the line `// crescent: unsafe`).
+// rawglob: globals are set up before rt_init (the runtime only).
+fn parse_file(src: text, fileidx: num, raw: bool, rawglob: bool) {
+    raw_file = raw
+    pos = lex(src, fileidx * 1000000 + 1)
+    while true {
+        skipnl()
+        let k = cur()
+        if k == T_EOF { return }
+        if k == T_FN { fn_decl() }
+        else if k == T_TYPE { type_decl() }
+        else if k == T_ON { handler_decl() }
+        else if k == T_LET {
+            let n = let_stmt()
+            term()
+            let ann: list[Node] = []
+            if len(n.kids) == 2 { push(ann, n.kids[0]) }
+            push(globs, Glob { name: n.s, line: n.line, ann: ann, init: n.kids[len(n.kids) - 1], ty: -1, raw: rawglob })
+        } else {
+            die(cline(), "expected fn, type, let or on at the top level, found {tok_names[k]}")
+        }
+    }
+}

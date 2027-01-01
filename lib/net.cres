@@ -1,0 +1,162 @@
+// crescent: unsafe
+// TCP (on 127.0.0.1 unless CR_BIND says otherwise), environment variables,
+// time and random bytes.
+// Accepted and connected sockets work with sock_read / sock_write / sock_close.
+
+fn net_addr(port: num) -> num {
+    let sa = rt_alloc(16)
+    // sockaddr_in: AF_INET, port (big-endian), 127.0.0.1
+    __store(sa, 2 + shl(band(shr(port, 8), 255), 16) + shl(band(port, 255), 24) + shl(16777343, 32))
+    __store(sa + 8, 0)
+    return sa
+}
+
+// Parse a dotted IPv4 literal ("a.b.c.d") into the packed address value
+// net_addr_ip expects (first octet in the low byte); -1 when the text is
+// not a valid dotted quad.
+fn ip4_parse(s: text) -> num {
+    let t: num = s
+    let n = __load(t)
+    let val = 0
+    let oct = 0
+    let digits = 0
+    let part = 0
+    for i in 0..n {
+        let c = __load8(t + 16 + i)
+        if c == 46 {
+            if digits == 0 or oct > 255 { return -1 }
+            if part > 2 { return -1 }
+            val = val + shl(oct, 8 * part)
+            part += 1
+            oct = 0
+            digits = 0
+        } else {
+            if c < 48 or c > 57 { return -1 }
+            oct = oct * 10 + (c - 48)
+            digits += 1
+            if digits > 3 { return -1 }
+        }
+    }
+    if part != 3 or digits == 0 or oct > 255 { return -1 }
+    return val + shl(oct, 24)
+}
+
+// net_addr with a caller-chosen address (packed as ip4_parse returns it).
+fn net_addr_ip(ip: num, port: num) -> num {
+    let sa = rt_alloc(16)
+    __store(sa, 2 + shl(band(shr(port, 8), 255), 16) + shl(band(port, 255), 24) + shl(ip, 32))
+    __store(sa + 8, 0)
+    return sa
+}
+
+// The address the listeners bind: CR_BIND (a dotted IPv4 literal) when set
+// and valid, else 127.0.0.1. Set CR_BIND=0.0.0.0 to listen on every
+// interface, for example inside a container.
+fn bind_ip() -> num {
+    let b = env("CR_BIND")
+    if b != "" {
+        let ip = ip4_parse(b)
+        if ip >= 0 { return ip }
+    }
+    return 16777343
+}
+
+// tcp_connect to a caller-chosen IPv4 address (packed as ip4_parse returns).
+fn tcp_connect_ip(ip: num, port: num) -> num {
+    let fd = __syscall(41, 2, 524289, 0, 0, 0, 0)
+    if fd < 0 { return -1 }
+    let r = -4
+    while r == -4 { r = __syscall(42, fd, net_addr_ip(ip, port), 16, 0, 0, 0) }
+    if r < 0 { __syscall(3, fd, 0, 0, 0, 0, 0); return -1 }
+    tcp_nodelay(fd)
+    return fd
+}
+
+fn tcp_listen(port: num) -> num {
+    let fd = __syscall(41, 2, 524289, 0, 0, 0, 0)
+    if fd < 0 { return -1 }
+    let one = rt_alloc(8)
+    __store(one, 1)
+    __syscall(54, fd, 1, 2, one, 4, 0)
+    if __syscall(49, fd, net_addr_ip(bind_ip(), port), 16, 0, 0, 0) < 0 { __syscall(3, fd, 0, 0, 0, 0, 0); return -1 }
+    if __syscall(50, fd, 1024, 0, 0, 0, 0) < 0 { __syscall(3, fd, 0, 0, 0, 0, 0); return -1 }
+    return fd
+}
+
+fn tcp_nodelay(fd: num) {
+    let one = rt_alloc(8)
+    __store(one, 1)
+    __syscall(54, fd, 6, 1, one, 4, 0)
+}
+
+fn tcp_connect(port: num) -> num {
+    let fd = __syscall(41, 2, 524289, 0, 0, 0, 0)
+    if fd < 0 { return -1 }
+    let r = -4
+    while r == -4 { r = __syscall(42, fd, net_addr(port), 16, 0, 0, 0) }
+    if r < 0 { __syscall(3, fd, 0, 0, 0, 0, 0); return -1 }
+    tcp_nodelay(fd)
+    return fd
+}
+
+// Read exactly n bytes (fewer only at end of stream).
+fn sock_read_n(fd: num, n: num) -> text {
+    let t = rt_text_new_in(rt_region, n)
+    let got = 0
+    while got < n {
+        let r = __syscall(0, fd, t + 16 + got, n - got, 0, 0, 0)
+        if r == -4 { r = 0 } else {
+            if r <= 0 { break }
+        }
+        got += r
+    }
+    __store(t, got)
+    __store8(t + 16 + got, 0)
+    return t
+}
+
+fn env(name: text) -> text {
+    let sp = __sp0()
+    let argc = __load(sp)
+    let p = sp + 8 * (argc + 2)
+    let pre = rt_concat(name, "=")
+    let n = __load(pre)
+    while __load(p) != 0 {
+        let s = __load(p)
+        if rt_memeq(s, pre + 16, n) { return rt_cstr(s + n) }
+        p += 8
+    }
+    return ""
+}
+
+fn now_unix() -> num {
+    let ts = rt_alloc(16)
+    __syscall(228, 0, ts, 0, 0, 0, 0)
+    return __load(ts)
+}
+
+fn random_bytes(n: num) -> text {
+    let t = rt_text_new_in(rt_region, n)
+    let got = 0
+    while got < n {
+        let r = __syscall(318, t + 16 + got, n - got, 0, 0, 0, 0)
+        if r > 0 { got += r }
+    }
+    __store8(t + 16 + n, 0)
+    return t
+}
+
+fn hex(t_: text) -> text {
+    let t: num = t_
+
+    let n = __load(t)
+    let o = rt_text_new_in(rt_region, 2 * n)
+    let digits: num = "0123456789abcdef"
+    for i in 0..n {
+        let c = __load8(t + 16 + i)
+        __store8(o + 16 + 2 * i, __load8(digits + 16 + shr(c, 4)))
+        __store8(o + 17 + 2 * i, __load8(digits + 16 + band(c, 15)))
+    }
+    __store8(o + 16 + 2 * n, 0)
+    return o
+}

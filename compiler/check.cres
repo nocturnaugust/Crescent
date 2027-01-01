@@ -1,0 +1,873 @@
+// Crescent compiler: type checker and name resolver.
+
+// ---------- type table ----------
+let ty_k: list[num] = []
+let ty_e: list[num] = []
+let ty_r: list[num] = []
+let ty_cache: map[num] = {}
+
+fn new_type(k: num, e: num, r: num) -> num {
+    push(ty_k, k)
+    push(ty_e, e)
+    push(ty_r, r)
+    return len(ty_k) - 1
+}
+fn ty_comp(k: num, e: num) -> num {
+    let key = "{k}:{e}"
+    if has(ty_cache, key) { return ty_cache[key] }
+    let t = new_type(k, e, -1)
+    ty_cache[key] = t
+    return t
+}
+fn ty_list(e: num) -> num { return ty_comp(TY_LIST, e) }
+fn ty_map(e: num) -> num { return ty_comp(TY_MAP, e) }
+
+let TV = 0
+let TN = 1
+let TB = 2
+let TT = 3
+let TUSER = 4
+let TROOM = 5
+let TMSG = 6
+let TLT = 7
+
+fn ty_str(t: num) -> text {
+    let k = ty_k[t]
+    if k == TY_VOID { return "nothing" }
+    if k == TY_NUM { return "num" }
+    if k == TY_BOOL { return "bool" }
+    if k == TY_TEXT { return "text" }
+    if k == TY_LIST { return "list[{ty_str(ty_e[t])}]" }
+    if k == TY_MAP { return "map[{ty_str(ty_e[t])}]" }
+    return recs[ty_r[t]].name
+}
+fn is_ptr(t: num) -> bool { return ty_k[t] >= TY_TEXT }
+
+// ---------- builtins ----------
+let builtin_names = ["print", "len", "push", "pop", "has", "keys", "remove", "str", "to_num", "upper",
+    "lower", "trim", "split", "join", "slice", "find", "replace", "repeat", "html",
+    "reply", "send", "mute", "kick", "new_user", "new_room", "deliver", "enter", "exit",
+    "assert", "clock", "abs", "min", "max",
+    "args", "read_file", "write_file", "write_bin", "code", "chr", "eprint", "quit",
+    "shl", "shr", "band", "bor", "bxor",
+    "__load", "__store", "__load8", "__store8", "__syscall", "__call2", "__sp0", "__handlers",
+    "__nhandlers", "__files", "__div", "__mod", "__desc", "__runtime",
+    "sock_listen", "sock_connect", "sock_accept", "sock_read", "sock_write", "sock_close",
+    "arena_begin", "arena_end", "__argon_block"]
+let B_PRINT = 0
+let B_LEN = 1
+let B_PUSH = 2
+let B_POP = 3
+let B_HAS = 4
+let B_KEYS = 5
+let B_REMOVE = 6
+let B_STR = 7
+let B_TONUM = 8
+let B_UPPER = 9
+let B_LOWER = 10
+let B_TRIM = 11
+let B_SPLIT = 12
+let B_JOIN = 13
+let B_SLICE = 14
+let B_FIND = 15
+let B_REPLACE = 16
+let B_REPEAT = 17
+let B_HTML = 18
+let B_REPLY = 19
+let B_SEND = 20
+let B_MUTE = 21
+let B_KICK = 22
+let B_NEWUSER = 23
+let B_NEWROOM = 24
+let B_DELIVER = 25
+let B_ENTER = 26
+let B_EXIT = 27
+let B_ASSERT = 28
+let B_CLOCK = 29
+let B_ABS = 30
+let B_MIN = 31
+let B_MAX = 32
+let B_ARGS = 33
+let B_READFILE = 34
+let B_WRITEFILE = 35
+let B_WRITEBIN = 36
+let B_CODE = 37
+let B_CHR = 38
+let B_EPRINT = 39
+let B_QUIT = 40
+let B_SHL = 41
+let B_SHR = 42
+let B_BAND = 43
+let B_BOR = 44
+let B_BXOR = 45
+let B_LOAD = 46
+let B_STORE = 47
+let B_LOAD8 = 48
+let B_STORE8 = 49
+let B_SYSCALL = 50
+let B_CALL2 = 51
+let B_SP0 = 52
+let B_HANDLERS = 53
+let B_NHANDLERS = 54
+let B_FILES = 55
+let B_DIV = 56
+let B_MOD = 57
+let B_DESC = 58
+let B_RUNTIME = 59
+let B_SOCKLISTEN = 60
+let B_SOCKCONNECT = 61
+let B_SOCKACCEPT = 62
+let B_SOCKREAD = 63
+let B_SOCKWRITE = 64
+let B_SOCKCLOSE = 65
+let B_ARENABEGIN = 66
+let B_ARENAEND = 67
+let B_ARGONBLOCK = 68
+let B_FIRST_RAW = 46
+
+let bi_idx: map[num] = {}
+let fn_idx: map[num] = {}
+let rec_idx: map[num] = {}
+let glob_idx: map[num] = {}
+
+// ---------- scopes ----------
+let loc_names: list[text] = []
+let loc_types: list[num] = []
+let loc_slots: list[num] = []
+let nslots = 0
+let nglobals_visible = 0
+let loop_depth = 0
+let cur_ret = -1
+let in_handler = false
+let cur_raw = false
+
+fn declare(name: text, t: num, slot: num) {
+    push(loc_names, name)
+    push(loc_types, t)
+    push(loc_slots, slot)
+}
+fn new_slot() -> num {
+    nslots += 1
+    return nslots - 1
+}
+fn scope_cut(mark: num) {
+    while len(loc_names) > mark {
+        pop(loc_names)
+        pop(loc_types)
+        pop(loc_slots)
+    }
+}
+
+fn compat(got: num, want: num) -> bool {
+    if got == want { return true }
+    if cur_raw and ((got == TN and is_ptr(want)) or (want == TN and is_ptr(got))) { return true }
+    return false
+}
+fn want(e: Node, got: num, exp: num, what: text) {
+    if not compat(got, exp) { die(e.line, "{what} should be {ty_str(exp)}, but it is {ty_str(got)}") }
+}
+
+fn resolve(r: Node) -> num {
+    if r.n == TY_NUM { return TN }
+    if r.n == TY_BOOL { return TB }
+    if r.n == TY_TEXT { return TT }
+    if r.n == TY_LIST { return ty_list(resolve(r.kids[0])) }
+    if r.n == TY_MAP { return ty_map(resolve(r.kids[0])) }
+    if not has(rec_idx, r.s) { die(r.line, "unknown type '{r.s}'") }
+    return recs[rec_idx[r.s]].ty
+}
+
+fn arg(c: Node, i: num, expect: num) -> num { return check(c.kids[i], expect) }
+fn nargs(c: Node, lo: num, hi: num) {
+    let n = len(c.kids)
+    if n < lo or n > hi {
+        if lo == hi {
+            let s = "s"
+            if lo == 1 { s = "" }
+            die(c.line, "{c.s}() takes {lo} argument{s}, got {n}")
+        }
+        die(c.line, "{c.s}() takes {lo} to {hi} arguments, got {n}")
+    }
+}
+fn argis(c: Node, i: num, t: num) {
+    let g = arg(c, i, t)
+    if not compat(g, t) { die(c.kids[i].line, "argument {i + 1} of {c.s}() should be {ty_str(t)}, but it is {ty_str(g)}") }
+}
+fn nums(c: Node, n: num) {
+    nargs(c, n, n)
+    for i in 0..n { argis(c, i, TN) }
+}
+
+fn check_builtin(c: Node, b: num) -> num {
+    if b == B_RUNTIME { nargs(c, 0, 0); return TT }
+    if b == B_SOCKLISTEN or b == B_SOCKCONNECT { nargs(c, 1, 1); argis(c, 0, TT); return TN }
+    if b == B_SOCKACCEPT { nargs(c, 1, 1); argis(c, 0, TN); return TN }
+    if b == B_SOCKREAD { nargs(c, 2, 2); argis(c, 0, TN); argis(c, 1, TN); return TT }
+    if b == B_SOCKWRITE { nargs(c, 2, 2); argis(c, 0, TN); argis(c, 1, TT); return TB }
+    if b == B_SOCKCLOSE { nargs(c, 1, 1); argis(c, 0, TN); return TV }
+    if b == B_ARENABEGIN or b == B_ARENAEND { nargs(c, 0, 0); return TV }
+    if b >= B_FIRST_RAW and not cur_raw { die(c.line, "{c.s}() is only for the runtime") }
+    if b == B_PRINT or b == B_STR or b == B_EPRINT {
+        nargs(c, 1, 1)
+        if arg(c, 0, -1) == TV { die(c.line, "{c.s}() needs a value") }
+        if b == B_STR { return TT }
+        return TV
+    }
+    if b == B_LEN {
+        nargs(c, 1, 1)
+        let t = arg(c, 0, -1)
+        if t != TT and ty_k[t] != TY_LIST and ty_k[t] != TY_MAP { die(c.line, "len() works on text, lists and maps, not {ty_str(t)}") }
+        return TN
+    }
+    if b == B_PUSH {
+        nargs(c, 2, 2)
+        let t = arg(c, 0, -1)
+        if ty_k[t] != TY_LIST { die(c.line, "push() needs a list first, not {ty_str(t)}") }
+        argis(c, 1, ty_e[t])
+        return TV
+    }
+    if b == B_POP {
+        nargs(c, 1, 1)
+        let t = arg(c, 0, -1)
+        if ty_k[t] != TY_LIST { die(c.line, "pop() needs a list, not {ty_str(t)}") }
+        return ty_e[t]
+    }
+    if b == B_HAS or b == B_REMOVE {
+        nargs(c, 2, 2)
+        let t = arg(c, 0, -1)
+        if ty_k[t] != TY_MAP { die(c.line, "{c.s}() needs a map first, not {ty_str(t)}") }
+        argis(c, 1, TT)
+        if b == B_HAS { return TB }
+        return TV
+    }
+    if b == B_KEYS {
+        nargs(c, 1, 1)
+        let t = arg(c, 0, -1)
+        if ty_k[t] != TY_MAP { die(c.line, "keys() needs a map, not {ty_str(t)}") }
+        return TLT
+    }
+    if b == B_TONUM { nargs(c, 1, 1); argis(c, 0, TT); return TN }
+    if b == B_UPPER or b == B_LOWER or b == B_TRIM or b == B_HTML { nargs(c, 1, 1); argis(c, 0, TT); return TT }
+    if b == B_SPLIT { nargs(c, 2, 2); argis(c, 0, TT); argis(c, 1, TT); return TLT }
+    if b == B_JOIN { nargs(c, 2, 2); argis(c, 0, TLT); argis(c, 1, TT); return TT }
+    if b == B_SLICE { nargs(c, 3, 3); argis(c, 0, TT); argis(c, 1, TN); argis(c, 2, TN); return TT }
+    if b == B_FIND {
+        nargs(c, 2, 3); argis(c, 0, TT); argis(c, 1, TT)
+        if len(c.kids) == 3 { argis(c, 2, TN) }
+        return TN
+    }
+    if b == B_REPLACE { nargs(c, 3, 3); argis(c, 0, TT); argis(c, 1, TT); argis(c, 2, TT); return TT }
+    if b == B_REPEAT { nargs(c, 2, 2); argis(c, 0, TT); argis(c, 1, TN); return TT }
+    if b == B_REPLY or b == B_KICK { nargs(c, 1, 1); argis(c, 0, TT); return TV }
+    if b == B_SEND { nargs(c, 2, 2); argis(c, 0, TT); argis(c, 1, TT); return TV }
+    if b == B_MUTE { nargs(c, 2, 2); argis(c, 0, TT); argis(c, 1, TN); return TV }
+    if b == B_NEWUSER { nargs(c, 2, 2); argis(c, 0, TT); argis(c, 1, TN); return TUSER }
+    if b == B_NEWROOM { nargs(c, 1, 1); argis(c, 0, TT); return TROOM }
+    if b == B_DELIVER { nargs(c, 3, 3); argis(c, 0, TUSER); argis(c, 1, TROOM); argis(c, 2, TT); return TV }
+    if b == B_ENTER or b == B_EXIT { nargs(c, 2, 2); argis(c, 0, TUSER); argis(c, 1, TROOM); return TV }
+    if b == B_ASSERT {
+        nargs(c, 1, 2)
+        argis(c, 0, TB)
+        if len(c.kids) == 2 { argis(c, 1, TT) }
+        return TV
+    }
+    if b == B_CLOCK or b == B_ARGS or b == B_SP0 or b == B_HANDLERS or b == B_NHANDLERS or b == B_FILES {
+        nargs(c, 0, 0)
+        if b == B_ARGS { return TLT }
+        return TN
+    }
+    if b == B_ABS { nums(c, 1); return TN }
+    if b == B_MIN or b == B_MAX or b == B_SHL or b == B_SHR or b == B_BAND or b == B_BOR or b == B_BXOR or b == B_DIV or b == B_MOD {
+        nums(c, 2)
+        return TN
+    }
+    if b == B_READFILE { nargs(c, 1, 1); argis(c, 0, TT); return TT }
+    if b == B_WRITEFILE { nargs(c, 2, 2); argis(c, 0, TT); argis(c, 1, TT); return TV }
+    if b == B_WRITEBIN { nargs(c, 3, 3); argis(c, 0, TT); argis(c, 1, ty_list(TN)); argis(c, 2, TB); return TV }
+    if b == B_CODE { nargs(c, 2, 2); argis(c, 0, TT); argis(c, 1, TN); return TN }
+    if b == B_CHR { nums(c, 1); return TT }
+    if b == B_QUIT { nums(c, 1); return TV }
+    if b == B_LOAD or b == B_LOAD8 { nums(c, 1); return TN }
+    if b == B_STORE or b == B_STORE8 { nums(c, 2); return TV }
+    if b == B_SYSCALL { nums(c, 7); return TN }
+    if b == B_ARGONBLOCK { nums(c, 5); return TV }
+    if b == B_CALL2 { nums(c, 3); return TV }
+    if b == B_DESC {
+        // __desc(value) -> address of the runtime descriptor of the value's static type
+        nargs(c, 1, 1)
+        arg(c, 0, -1)
+        return TN
+    }
+    die(c.line, "internal: unknown builtin")
+    return TV
+}
+
+fn lookup_var(e: Node) -> num {
+    let i = len(loc_names) - 1
+    while i >= 0 {
+        if loc_names[i] == e.s {
+            e.slot = loc_slots[i]
+            e.glob = 0
+            return loc_types[i]
+        }
+        i -= 1
+    }
+    if has(glob_idx, e.s) {
+        let g = glob_idx[e.s]
+        if g < nglobals_visible {
+            e.slot = g
+            e.glob = 1
+            return globs[g].ty
+        }
+    }
+    if has(fn_idx, e.s) or has(bi_idx, e.s) { die(e.line, "'{e.s}' is a function; call it with ()") }
+    die(e.line, "unknown name '{e.s}'")
+    return TV
+}
+
+fn check(e: Node, expect: num) -> num {
+    e.ty = check_inner(e, expect)
+    return e.ty
+}
+
+fn check_inner(e: Node, expect: num) -> num {
+    let k = e.k
+    if k == N_NUM { return TN }
+    if k == N_BOOL { return TB }
+    if k == N_STR { return TT }
+    if k == N_INTERP {
+        for p in e.kids {
+            if check(p, -1) == TV { die(e.line, "a \{\} in text has no value") }
+        }
+        return TT
+    }
+    if k == N_IDENT { return lookup_var(e) }
+    if k == N_LIST {
+        if len(e.kids) == 0 {
+            if expect < 0 or ty_k[expect] != TY_LIST { die(e.line, "an empty list needs a known type, like: let xs: list[num] = []") }
+            return expect
+        }
+        let hint = -1
+        if expect >= 0 and ty_k[expect] == TY_LIST { hint = ty_e[expect] }
+        let el = check(e.kids[0], hint)
+        if el == TV { die(e.line, "list item has no value") }
+        for i in 1..len(e.kids) { want(e.kids[i], check(e.kids[i], el), el, "every list item") }
+        return ty_list(el)
+    }
+    if k == N_MAP {
+        if len(e.kids) == 0 {
+            if expect < 0 or ty_k[expect] != TY_MAP { die(e.line, "an empty map needs a known type, like: let m: map[num] = \{\}") }
+            return expect
+        }
+        let el = -1
+        let i = 0
+        while i < len(e.kids) {
+            want(e.kids[i], check(e.kids[i], TT), TT, "a map key")
+            let hint = el
+            if hint < 0 and expect >= 0 and ty_k[expect] == TY_MAP { hint = ty_e[expect] }
+            let v = check(e.kids[i + 1], hint)
+            if v == TV { die(e.line, "map value has no value") }
+            if el < 0 { el = v } else { want(e.kids[i + 1], v, el, "every map value") }
+            i += 2
+        }
+        return ty_map(el)
+    }
+    if k == N_REC {
+        if not has(rec_idx, e.s) { die(e.line, "unknown record type '{e.s}'") }
+        let r = recs[rec_idx[e.s]]
+        if r.builtin { die(e.line, "unknown record type '{e.s}'") }
+        let nf = len(r.fnames)
+        let seen: list[num] = []
+        for j in 0..nf { push(seen, 0) }
+        for i in 0..len(e.kids) {
+            let f = -1
+            for j in 0..nf {
+                if r.fnames[j] == e.names[i] { f = j }
+            }
+            if f < 0 { die(e.line, "{r.name} has no field '{e.names[i]}'") }
+            if seen[f] > 0 { die(e.line, "field '{e.names[i]}' given twice") }
+            seen[f] = 1
+            push(e.fmap, f)
+            want(e.kids[i], check(e.kids[i], r.ftypes[f]), r.ftypes[f], "field value")
+        }
+        for j in 0..nf {
+            if seen[j] == 0 { die(e.line, "{r.name} needs a value for field '{r.fnames[j]}'") }
+        }
+        return r.ty
+    }
+    if k == N_FIELD {
+        let t = check(e.kids[0], -1)
+        if ty_k[t] != TY_REC { die(e.line, "{ty_str(t)} has no fields (asked for '.{e.s}')") }
+        let r = recs[ty_r[t]]
+        for j in 0..len(r.fnames) {
+            if r.fnames[j] == e.s {
+                e.field = j
+                return r.ftypes[j]
+            }
+        }
+        die(e.line, "{r.name} has no field '{e.s}'")
+    }
+    if k == N_INDEX {
+        let t = check(e.kids[0], -1)
+        if ty_k[t] == TY_LIST {
+            want(e.kids[1], check(e.kids[1], TN), TN, "a list index")
+            return ty_e[t]
+        }
+        if ty_k[t] == TY_MAP {
+            want(e.kids[1], check(e.kids[1], TT), TT, "a map key")
+            return ty_e[t]
+        }
+        if t == TT {
+            want(e.kids[1], check(e.kids[1], TN), TN, "a text index")
+            return TT
+        }
+        die(e.line, "{ty_str(t)} can't be indexed")
+    }
+    if k == N_CALL {
+        if has(fn_idx, e.s) {
+            let fi = fn_idx[e.s]
+            let f = fns[fi]
+            e.fni = fi
+            let np = len(f.pnames)
+            if len(e.kids) != np {
+                let s = "s"
+                if np == 1 { s = "" }
+                die(e.line, "{f.name}() takes {np} argument{s}, got {len(e.kids)}")
+            }
+            for i in 0..np { argis(e, i, f.pt[i]) }
+            return f.rt
+        }
+        if not has(bi_idx, e.s) { die(e.line, "unknown function '{e.s}'") }
+        e.bi = bi_idx[e.s]
+        return check_builtin(e, e.bi)
+    }
+    if k == N_UNARY {
+        let t = check(e.kids[0], -1)
+        if e.op == T_MINUS {
+            want(e.kids[0], t, TN, "the value after -")
+            return TN
+        }
+        want(e.kids[0], t, TB, "the value after not")
+        return TB
+    }
+    if k == N_BINARY {
+        let a = check(e.kids[0], -1)
+        let hint = a
+        if e.op == T_CONTAINS and ty_k[a] == TY_LIST { hint = ty_e[a] }
+        let b = check(e.kids[1], hint)
+        let op = e.op
+        if op == T_PLUS {
+            if a == TN and b == TN { return TN }
+            if a == TT and b == TT { return TT }
+            die(e.line, "can't add {ty_str(a)} and {ty_str(b)} (use \"\{x\}\" to put values in text)")
+        }
+        if op == T_MINUS or op == T_STAR or op == T_SLASH or op == T_PERCENT {
+            if a == TN and b == TN { return TN }
+            die(e.line, "'{tok_names[op]}' needs numbers, got {ty_str(a)} and {ty_str(b)}")
+        }
+        if op == T_EQ or op == T_NE {
+            if not compat(b, a) { die(e.line, "can't compare {ty_str(a)} with {ty_str(b)}") }
+            if a == TV { die(e.line, "can't compare nothing") }
+            return TB
+        }
+        if op == T_LT or op == T_LE or op == T_GT or op == T_GE {
+            if a == b and (a == TN or a == TT) { return TB }
+            die(e.line, "'{tok_names[op]}' compares numbers or texts, got {ty_str(a)} and {ty_str(b)}")
+        }
+        if op == T_AND or op == T_OR {
+            want(e.kids[0], a, TB, "the left side")
+            want(e.kids[1], b, TB, "the right side")
+            return TB
+        }
+        if op == T_STARTS or op == T_ENDS {
+            want(e.kids[0], a, TT, "the left side")
+            want(e.kids[1], b, TT, "the right side")
+            return TB
+        }
+        if op == T_CONTAINS {
+            if a == TT {
+                want(e.kids[1], b, TT, "the right side")
+                return TB
+            }
+            if ty_k[a] == TY_LIST {
+                want(e.kids[1], b, ty_e[a], "the item")
+                return TB
+            }
+            die(e.line, "contains works on text and lists, not {ty_str(a)}")
+        }
+    }
+    die(e.line, "internal: not an expression")
+    return TV
+}
+
+fn check_stmt(s: Node) {
+    let k = s.k
+    if k == N_LET {
+        let ann = -1
+        if len(s.kids) == 2 { ann = resolve(s.kids[0]) }
+        let init = s.kids[len(s.kids) - 1]
+        let t = check(init, ann)
+        if t == TV { die(s.line, "'{s.s}' would hold nothing") }
+        if ann >= 0 and not compat(t, ann) { die(s.line, "'{s.s}' is declared {ty_str(ann)} but given {ty_str(t)}") }
+        if ann >= 0 { t = ann }
+        s.ty = t
+        s.slot = new_slot()
+        declare(s.s, t, s.slot)
+        return
+    }
+    if k == N_ASSIGN {
+        let tg = s.kids[0]
+        let t = -1
+        if tg.k == N_IDENT {
+            t = lookup_var(tg)
+            tg.ty = t
+        } else {
+            t = check(tg, -1)
+        }
+        let v = check(s.kids[1], t)
+        if s.op == T_PLUSEQ {
+            if not ((t == TN and v == TN) or (t == TT and v == TT)) {
+                die(s.line, "+= needs num += num or text += text, got {ty_str(t)} and {ty_str(v)}")
+            }
+        } else if s.op == T_MINUSEQ {
+            if t != TN or v != TN { die(s.line, "-= needs numbers") }
+        } else {
+            want(s.kids[1], v, t, "the new value")
+        }
+        return
+    }
+    if k == N_IF {
+        want(s.kids[0], check(s.kids[0], TB), TB, "an if condition")
+        check_block(s.kids[1])
+        if len(s.kids) > 2 { check_block(s.kids[2]) }
+        return
+    }
+    if k == N_WHILE {
+        want(s.kids[0], check(s.kids[0], TB), TB, "a while condition")
+        s.n = nslots
+        loop_depth += 1
+        check_block(s.kids[1])
+        loop_depth -= 1
+        return
+    }
+    if k == N_FOR {
+        let t = check(s.kids[0], -1)
+        let el = -1
+        if ty_k[t] == TY_LIST { el = ty_e[t] }
+        else if ty_k[t] == TY_MAP { el = TT }
+        else { die(s.line, "for ... in needs a list, a map or a range a..b, not {ty_str(t)}") }
+        s.slot2 = new_slot()
+        s.slot3 = new_slot()
+        s.n = nslots
+        let mark = len(loc_names)
+        s.slot = new_slot()
+        s.ty = el
+        declare(s.s, el, s.slot)
+        loop_depth += 1
+        check_block(s.kids[1])
+        loop_depth -= 1
+        scope_cut(mark)
+        return
+    }
+    if k == N_FORRANGE {
+        want(s.kids[0], check(s.kids[0], TN), TN, "the range start")
+        want(s.kids[1], check(s.kids[1], TN), TN, "the range end")
+        s.slot2 = new_slot()
+        s.slot3 = new_slot()
+        s.n = nslots
+        let mark = len(loc_names)
+        s.slot = new_slot()
+        declare(s.s, TN, s.slot)
+        loop_depth += 1
+        check_block(s.kids[2])
+        loop_depth -= 1
+        scope_cut(mark)
+        return
+    }
+    if k == N_RETURN {
+        if cur_ret < 0 { die(s.line, "return outside a function or handler") }
+        if len(s.kids) > 0 {
+            if cur_ret == TV {
+                if in_handler { die(s.line, "handlers don't return values") }
+                die(s.line, "this function returns nothing")
+            }
+            want(s.kids[0], check(s.kids[0], cur_ret), cur_ret, "the returned value")
+        } else if cur_ret != TV {
+            die(s.line, "return needs a {ty_str(cur_ret)} value")
+        }
+        return
+    }
+    if k == N_BREAK or k == N_CONTINUE {
+        if loop_depth == 0 {
+            let w = "break"
+            if k == N_CONTINUE { w = "continue" }
+            die(s.line, "{w} outside a loop")
+        }
+        return
+    }
+    if k == N_EXPR {
+        check(s.kids[0], -1)
+        return
+    }
+    if k == N_BLOCK {
+        check_block(s)
+        return
+    }
+    die(s.line, "internal: not a statement")
+}
+
+fn check_block(b: Node) {
+    let mark = len(loc_names)
+    for s in b.kids { check_stmt(s) }
+    scope_cut(mark)
+}
+
+fn always_returns(s: Node) -> bool {
+    if s.k == N_RETURN { return true }
+    if s.k == N_BLOCK { return len(s.kids) > 0 and always_returns(s.kids[len(s.kids) - 1]) }
+    if s.k == N_IF { return len(s.kids) > 2 and always_returns(s.kids[1]) and always_returns(s.kids[2]) }
+    if s.k == N_WHILE { return s.kids[0].k == N_BOOL and s.kids[0].n == 1 }
+    return false
+}
+
+fn builtin_rec(name: text, fnames: list[text], ftypes: list[num]) -> Rec {
+    let refs: list[Node] = []
+    let r = Rec { name: name, line: 0, fnames: fnames, frefs: refs, ftypes: ftypes, builtin: true, ty: -1 }
+    return r
+}
+
+fn check_program() {
+    new_type(TY_VOID, -1, -1)
+    new_type(TY_NUM, -1, -1)
+    new_type(TY_BOOL, -1, -1)
+    new_type(TY_TEXT, -1, -1)
+    let user_t = new_type(TY_REC, -1, 0)
+    let room_t = new_type(TY_REC, -1, 1)
+    new_type(TY_REC, -1, 2)
+    ty_list(TT)
+    let all: list[Rec] = []
+    push(all, builtin_rec("user", ["name", "rank", "id"], [TT, TN, TN]))
+    push(all, builtin_rec("room", ["name", "id"], [TT, TN]))
+    push(all, builtin_rec("message", ["text", "user", "room", "mention"], [TT, user_t, room_t, TT]))
+    for i in 0..3 { all[i].ty = TUSER + i }
+    for r in recs { push(all, r) }
+    recs = all
+    for i in 0..len(recs) {
+        let r = recs[i]
+        if has(rec_idx, r.name) { die(r.line, "type '{r.name}' is defined twice") }
+        rec_idx[r.name] = i
+        if not r.builtin { r.ty = new_type(TY_REC, -1, i) }
+    }
+    for r in recs {
+        if not r.builtin {
+            for j in 0..len(r.fnames) {
+                for q in 0..j {
+                    if r.fnames[q] == r.fnames[j] { die(r.line, "field '{r.fnames[j]}' appears twice") }
+                }
+                let ft = resolve(r.frefs[j])
+                if ft == r.ty { die(r.line, "{r.name} can't contain itself directly (use a list[{r.name}])") }
+                push(r.ftypes, ft)
+            }
+        }
+    }
+    for i in 0..len(builtin_names) { bi_idx[builtin_names[i]] = i }
+    for i in 0..len(fns) {
+        let f = fns[i]
+        if has(bi_idx, f.name) { die(f.line, "'{f.name}' is a built-in function name") }
+        if has(fn_idx, f.name) { die(f.line, "function '{f.name}' is defined twice") }
+        fn_idx[f.name] = i
+        cur_raw = f.raw
+        for r in f.prefs { push(f.pt, resolve(r)) }
+        if len(f.ret) > 0 { f.rt = resolve(f.ret[0]) } else { f.rt = TV }
+    }
+    for i in 0..len(globs) {
+        let g = globs[i]
+        if has(glob_idx, g.name) { die(g.line, "global '{g.name}' is defined twice") }
+        glob_idx[g.name] = i
+        nglobals_visible = i
+        scope_cut(0)
+        nslots = 0
+        cur_ret = -1
+        cur_raw = g.raw
+        let ann = -1
+        if len(g.ann) > 0 { ann = resolve(g.ann[0]) }
+        let t = check(g.init, ann)
+        if t == TV { die(g.line, "'{g.name}' would hold nothing") }
+        if ann >= 0 and not compat(t, ann) { die(g.line, "'{g.name}' is declared {ty_str(ann)} but given {ty_str(t)}") }
+        if ann >= 0 { t = ann }
+        g.ty = t
+    }
+    nglobals_visible = len(globs)
+    for f in fns {
+        scope_cut(0)
+        nslots = 0
+        loop_depth = 0
+        in_handler = false
+        cur_raw = f.raw
+        cur_ret = f.rt
+        for j in 0..len(f.pnames) { declare(f.pnames[j], f.pt[j], new_slot()) }
+        check_block(f.body)
+        if f.rt != TV and not always_returns(f.body) {
+            die(f.line, "function '{f.name}' can reach its end without returning a {ty_str(f.rt)}")
+        }
+        f.nslots = nslots
+    }
+    for h in hds {
+        scope_cut(0)
+        nslots = 0
+        loop_depth = 0
+        in_handler = true
+        cur_raw = false
+        cur_ret = TV
+        let t1 = TMSG
+        if h.kind == H_JOIN or h.kind == H_LEAVE { t1 = TUSER }
+        let t2 = TROOM
+        if h.kind == H_COMMAND { t2 = TLT }
+        declare(h.p1, t1, new_slot())
+        let s2 = new_slot()
+        if len(h.p2) > 0 { declare(h.p2, t2, s2) }
+        check_block(h.body)
+        h.nslots = nslots
+    }
+    if has(fn_idx, "main") {
+        let m = fns[fn_idx["main"]]
+        if len(m.pnames) > 0 or m.rt != TV { die(m.line, "main() takes no parameters and returns nothing") }
+    }
+}
+
+// ---------- inlining ----------
+// A call to a small function whose whole body is `return EXPR` becomes the
+// expression itself, in the caller's frame: the arguments are evaluated in
+// order into fresh caller slots, exactly as a call would, then the body runs
+// with its parameters read from those slots. No call, no frame, and the
+// parameters can live in registers.
+let inl_ok: list[bool] = []
+let inl_next = 0
+fn node_count(e: Node) -> num {
+    let c = 1
+    for x in e.kids { c += node_count(x) }
+    return c
+}
+fn calls_fn(e: Node, fi: num) -> bool {
+    if e.k == N_CALL and e.fni == fi { return true }
+    for x in e.kids {
+        if calls_fn(x, fi) { return true }
+    }
+    return false
+}
+fn inline_candidate(fi: num) -> bool {
+    let f = fns[fi]
+    if f.raw or f.rt == TV { return false }
+    let b = f.body
+    if len(b.kids) != 1 { return false }
+    let r = b.kids[0]
+    if r.k != N_RETURN or len(r.kids) != 1 { return false }
+    if node_count(r.kids[0]) > 40 { return false }
+    return not calls_fn(r.kids[0], fi)
+}
+fn clone_node(e: Node, base: num) -> Node {
+    let kids: list[Node] = []
+    for x in e.kids { push(kids, clone_node(x, base)) }
+    let n = Node { k: e.k, line: e.line, op: e.op, n: e.n, s: e.s, kids: kids, ty: e.ty, slot: e.slot,
+        slot2: e.slot2, slot3: e.slot3, glob: e.glob, field: e.field, fni: e.fni, bi: e.bi,
+        names: e.names, fmap: e.fmap }
+    if e.k == N_IDENT and e.glob == 0 { n.slot = base + e.slot }
+    if e.k == N_INLINE {
+        let fm: list[num] = []
+        for s in e.fmap { push(fm, base + s) }
+        n.fmap = fm
+    }
+    return n
+}
+fn inline_in(e: Node, depth: num) {
+    for x in e.kids { inline_in(x, depth) }
+    if e.k == N_CALL and e.fni >= 0 and inl_ok[e.fni] and depth < 3 {
+        let f = fns[e.fni]
+        let np = len(f.pnames)
+        let base = inl_next
+        inl_next += f.nslots
+        let fm: list[num] = []
+        for j in 0..np { push(fm, base + j) }
+        let body = clone_node(f.body.kids[0].kids[0], base)
+        inline_in(body, depth + 1)
+        let kids: list[Node] = []
+        for a in e.kids { push(kids, a) }
+        push(kids, body)
+        e.k = N_INLINE
+        e.kids = kids
+        e.fmap = fm
+        e.fni = -1
+    }
+}
+fn inline_calls() {
+    for i in 0..len(fns) { push(inl_ok, inline_candidate(i)) }
+    for f in fns {
+        if not f.raw {
+            inl_next = f.nslots
+            inline_in(f.body, 0)
+            f.nslots = inl_next
+        }
+    }
+    for h in hds {
+        inl_next = h.nslots
+        inline_in(h.body, 0)
+        h.nslots = inl_next
+    }
+}
+
+// ---------- constant folding ----------
+// Arithmetic, comparisons and bit operations on number literals are worked out
+// here, so `-1`, `shl(ones, 7)` with a literal, or `2 * 8` reach the code
+// generator as one literal (which it can also use as an instruction operand).
+fn to_lit(e: Node, k: num, v: num) {
+    let none: list[Node] = []
+    e.k = k
+    e.n = v
+    e.kids = none
+}
+fn fold(e: Node) {
+    for x in e.kids { fold(x) }
+    let k = e.k
+    if k == N_UNARY {
+        let a = e.kids[0]
+        if e.op == T_MINUS and a.k == N_NUM { to_lit(e, N_NUM, 0 - a.n); return }
+        if e.op != T_MINUS and a.k == N_BOOL { to_lit(e, N_BOOL, bnum(a.n == 0)); return }
+        return
+    }
+    if k == N_BINARY and len(e.kids) == 2 {
+        let a = e.kids[0]
+        let b = e.kids[1]
+        if a.k != N_NUM or b.k != N_NUM { return }
+        let op = e.op
+        if op == T_PLUS { to_lit(e, N_NUM, a.n + b.n); return }
+        if op == T_MINUS { to_lit(e, N_NUM, a.n - b.n); return }
+        if op == T_STAR { to_lit(e, N_NUM, a.n * b.n); return }
+        if op == T_EQ { to_lit(e, N_BOOL, bnum(a.n == b.n)); return }
+        if op == T_NE { to_lit(e, N_BOOL, bnum(a.n != b.n)); return }
+        if op == T_LT { to_lit(e, N_BOOL, bnum(a.n < b.n)); return }
+        if op == T_LE { to_lit(e, N_BOOL, bnum(a.n <= b.n)); return }
+        if op == T_GT { to_lit(e, N_BOOL, bnum(a.n > b.n)); return }
+        if op == T_GE { to_lit(e, N_BOOL, bnum(a.n >= b.n)); return }
+        return
+    }
+    if k == N_CALL and e.fni < 0 and len(e.kids) == 2 {
+        let a = e.kids[0]
+        let b = e.kids[1]
+        if a.k != N_NUM or b.k != N_NUM { return }
+        let bi = e.bi
+        if bi == B_BAND { to_lit(e, N_NUM, band(a.n, b.n)); return }
+        if bi == B_BOR { to_lit(e, N_NUM, bor(a.n, b.n)); return }
+        if bi == B_BXOR { to_lit(e, N_NUM, bxor(a.n, b.n)); return }
+        if bi == B_SHL { to_lit(e, N_NUM, shl(a.n, b.n)); return }
+        if bi == B_SHR { to_lit(e, N_NUM, shr(a.n, b.n)); return }
+    }
+}
+fn bnum(b: bool) -> num {
+    if b { return 1 }
+    return 0
+}
+fn fold_program() {
+    for g in globs { fold(g.init) }
+    for f in fns { fold(f.body) }
+    for h in hds { fold(h.body) }
+}

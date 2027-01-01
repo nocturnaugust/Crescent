@@ -1,0 +1,77 @@
+// Loops that build text run each pass in an arena. These cases check that
+// what the loop keeps survives, and that what it shares stays shared.
+type Box { name: text, items: list[text] }
+
+let seen: map[num] = {}
+let boxes: list[Box] = []
+
+fn label(i: num) -> text {
+    let s = ""
+    for j in 0..3 { s += "{i}." }
+    return s
+}
+
+fn find_first(xs: list[text], want: text) -> num {
+    for i in 0..len(xs) {
+        let k = "{xs[i]}!"
+        if k == want + "!" { return i }
+    }
+    return -1
+}
+
+fn main() {
+    // keys built in the loop are copied into the map
+    for i in 0..100000 {
+        let w = "w{i % 7}"
+        if has(seen, w) { seen[w] += 1 } else { seen[w] = 1 }
+    }
+    print(seen)
+
+    // a text kept in an outer variable survives the loop
+    let last = ""
+    for i in 0..5 { last = "x{i}" }
+    print(last)
+
+    // a box pushed and then changed is the same box (no copy)
+    for i in 0..3 {
+        let b = Box { name: "b{i}", items: [] }
+        push(boxes, b)
+        push(b.items, "first")
+        b.name = b.name + "!"
+    }
+    print(boxes[2].name)
+    print(boxes[1].items)
+
+    // break, continue and return inside passes that allocate
+    let n = 0
+    for i in 0..100 {
+        let t = "t{i}"
+        if i % 2 == 0 { continue }
+        if t == "t9" { break }
+        n += len(t)
+    }
+    print(n)
+    print(find_first(["a", "b", "c", "d"], "c"))
+    print(label(4))
+
+    // nested loops, inner and outer both building text
+    let total = 0
+    for i in 0..200 {
+        let row = "r{i}"
+        for j in 0..50 {
+            let cell = "{row}:{j}"
+            total += len(cell)
+        }
+    }
+    print(total)
+
+    // while loops too
+    let k = 0
+    let acc = 0
+    while k < 1000 {
+        let piece = upper("abc{k}")
+        acc += len(piece)
+        k += 1
+    }
+    print(acc)
+}

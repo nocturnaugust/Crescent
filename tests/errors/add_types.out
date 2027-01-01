@@ -1,0 +1,1 @@
+errors/add_types.cres:2: error: can't add num and text (use "{x}" to put values in text)

@@ -1,0 +1,29 @@
+// Chat handlers are part of the language. new_user, new_room, enter and
+// deliver let a program play out a conversation to test its handlers.
+let rolls = 0
+
+on join(u, r) {
+    send(r.name, "welcome, {u.name}!")
+}
+
+on message(msg) {
+    if msg.text contains "hello" {
+        reply("hi {msg.user.name}")
+    }
+}
+
+on command "roll" (msg, args) {
+    rolls += 1
+    let sides = 6
+    if len(args) > 0 { sides = to_num(args[0]) }
+    reply("{msg.user.name} rolled a d{sides}")
+}
+
+fn main() {
+    let ada = new_user("ada", 10)
+    let lobby = new_room("lobby")
+    enter(ada, lobby)
+    deliver(ada, lobby, "hello everyone")
+    deliver(ada, lobby, "!roll 20")
+    print("rolls: {rolls}")
+}

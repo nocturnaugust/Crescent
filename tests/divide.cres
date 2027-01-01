@@ -1,0 +1,43 @@
+// Division and remainder by constants (multiplied by a magic number) must
+// match division by a variable, for every sign and size.
+let bad = 0
+let checked = 0
+fn check(x: num, q: num, r: num, d: num) {
+    checked += 1
+    if q != x / d or r != x % d {
+        bad += 1
+        print("wrong: {x} / {d} gave {q} rem {r}")
+    }
+}
+fn main() {
+    let xs: list[num] = [0, 1, -1, 2, -2, 7, -7, 9, 10, -10, 99, 1000, -1001, 2147483647, -2147483648,
+        4611686018427387904, -4611686018427387904, 9223372036854775000 + 807, -9223372036854775000 - 807, shl(1, 63)]
+    let seed = 12345
+    for i in 0..2000 {
+        seed = seed * 6364136223846793005 + 1442695040888963407
+        push(xs, seed)
+        push(xs, shr(seed, i % 64))
+        push(xs, 0 - shr(seed, (i * 7) % 64))
+    }
+    for x in xs {
+        check(x, x / 1, x % 1, 1)
+        check(x, x / 2, x % 2, 2)
+        check(x, x / 3, x % 3, 3)
+        check(x, x / 5, x % 5, 5)
+        check(x, x / 7, x % 7, 7)
+        check(x, x / 8, x % 8, 8)
+        check(x, x / 10, x % 10, 10)
+        check(x, x / 16, x % 16, 16)
+        check(x, x / 60, x % 60, 60)
+        check(x, x / 100, x % 100, 100)
+        check(x, x / 641, x % 641, 641)
+        check(x, x / 1000, x % 1000, 1000)
+        check(x, x / 1023, x % 1023, 1023)
+        check(x, x / 1024, x % 1024, 1024)
+        check(x, x / 12345, x % 12345, 12345)
+        check(x, x / 65536, x % 65536, 65536)
+        check(x, x / 1000000007, x % 1000000007, 1000000007)
+        check(x, x / 2147483647, x % 2147483647, 2147483647)
+    }
+    print("{checked} checked, {bad} wrong")
+}

@@ -1,0 +1,9 @@
+// Using the standard library: SHA-256 from lib/crypto.cres, printed with
+// hex() from lib/net.cres. Build it with the library files listed too:
+//   bin/crescentc examples/sha256.cres lib/crypto.cres lib/crypto_consts.cres lib/net.cres -o sha256
+fn main() {
+    let a = args()
+    let input = "hello"
+    if len(a) > 0 { input = a[0] }
+    print(hex(sha256(input)))
+}

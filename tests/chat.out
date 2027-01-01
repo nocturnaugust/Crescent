@@ -1,0 +1,14 @@
+[lobby] bot: welcome ada (#1)
+[den] bot: welcome ren (#2)
+* mute ren for 600s
+[lobby] bot: Muted ren for 10 minutes.
+[den] bot: hi ren!
+[lobby] bot: ada rolls a d20: 11
+[den] bot: ada rolls a d6: 4
+[lobby] bot: bye ren
+3
+ren: !MUTE @ADA
+ada: !MUTE @REN PLEASE
+ada: !ROLL 20
+{"ren": 600}
+user {name: "ada", rank: 100, id: 1}
